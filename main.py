@@ -32,7 +32,7 @@ TRIGGERS = {"L1+R1": {"L1", "R1"}, "View+Menu": {"View", "Menu"},
 STOP = {"L3", "R3"}
 BACK_KEYS = ("L4", "L5", "R4", "R5")
 # Valve Deck controller state report (type 0x09), documented by hid-steam.
-# Only read the six button bits needed for invocation/emergency stop.
+# Read only button bits; no keyboard, mouse, gyro, or touchpad capture.
 BACK_BITS = {"L4": (13, 1), "L5": (9, 7), "R4": (13, 2),
              "R5": (10, 0), "L3": (10, 6), "R3": (11, 2)}
 
@@ -42,17 +42,47 @@ def decode_deck_report(data):
     return {key for key, (offset, bit) in BACK_BITS.items()
             if data[offset] & (1 << bit)}
 
+NATIVE_SOURCE = "native-deck"
+NATIVE_BITS = {**BACK_BITS, "R2": (8, 0), "L2": (8, 1), "R1": (8, 2),
+               "L1": (8, 3), "Y": (8, 4), "B": (8, 5), "X": (8, 6),
+               "A": (8, 7), "Up": (9, 0), "Right": (9, 1), "Left": (9, 2),
+               "Down": (9, 3), "View": (9, 4), "Menu": (9, 6)}
+
+def decode_native_buttons(data):
+    if len(data) != 64 or data[:3] != b"\x01\x00\x09":
+        return None
+    return {key for key, (offset, bit) in NATIVE_BITS.items()
+            if data[offset] & (1 << bit)}
+
 def native_deck_paths():
     """Only Valve's built-in Deck controller VID/PID, not unrelated HID devices."""
     paths = []
     for item in sorted(Path("/sys/class/hidraw").glob("hidraw*")):
         try:
-            lines = (item / "device" / "uevent").read_text().splitlines()
-            ident = next((line[7:] for line in lines if line.startswith("HID_ID=")), "")
-            parts = ident.split(":")
-            if len(parts) == 3 and int(parts[1], 16) == 0x28DE and int(parts[2], 16) == 0x1205:
-                paths.append("/dev/" + item.name)
-        except (OSError, ValueError):
+            dev = (item / "device").resolve()
+            matched = False
+            # Standard HID uevent plus USB parent fallback for different kernels.
+            for parent in (dev, *list(dev.parents)[:6]):
+                try:
+                    ident = next((line[7:] for line in (parent / "uevent").read_text().splitlines()
+                                  if line.startswith("HID_ID=")), "")
+                    parts = ident.split(":")
+                    if len(parts) == 3 and int(parts[1], 16) == 0x28DE and int(parts[2], 16) == 0x1205:
+                        matched = True
+                        break
+                except (OSError, ValueError):
+                    pass
+                try:
+                    if (parent / "idVendor").read_text().strip().lower() == "28de" and (parent / "idProduct").read_text().strip().lower() == "1205":
+                        matched = True
+                        break
+                except OSError:
+                    pass
+            if matched:
+                node = "/dev/" + item.name
+                if os.path.exists(node):
+                    paths.append(node)
+        except OSError:
             continue
     return paths
 
@@ -62,11 +92,14 @@ def open_native_deck(timeout=1.5):
     """
     fds = {}
     selected = None
+    candidates = native_deck_paths()
+    denied = []
     try:
-        for path in native_deck_paths():
+        for path in candidates:
             try:
                 fds[os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)] = path
-            except OSError:
+            except OSError as e:
+                denied.append(f"{path}: {e.strerror}")
                 continue
         end = time.monotonic() + timeout
         while fds and time.monotonic() < end:
@@ -82,11 +115,14 @@ def open_native_deck(timeout=1.5):
                     os.close(fd)
                     del fds[fd]
                     continue
-                state = decode_deck_report(data)
+                state = decode_native_buttons(data)
                 if state is not None:
                     selected = fd
                     return fd, fds[fd], state
-        raise ValueError("未收到 Steam Deck 原生手柄报告。请在游戏模式中开启插件，并检查 SteamOS 兼容性。")
+        reason = ("没有找到 Valve 28DE:1205 HID 节点" if not candidates else
+                  "; ".join(denied) if denied and not fds else
+                  "发现 " + ", ".join(candidates) + "，但未收到有效的 64 字节手柄状态报告")
+        raise ValueError(reason + "。请在游戏模式中重试，或运行输入诊断。")
     finally:
         for fd in fds:
             if fd != selected:
@@ -257,6 +293,9 @@ class Engine:
         self.back_cfg = {}
         self.back_session = None
         self.back_thread = None
+        self.native_session = None
+        self.native_thread = None
+        self.native_held = set()
         self.back_held = set()
         self.back_playing = ""
         self.pending_back = None
@@ -381,7 +420,7 @@ class Engine:
             session = object()
             self.back_session = session
             self.back_cfg = config
-            self.back_held = initial
+            self.back_held = set(initial) & set(BACK_BITS)
             self.source = None
             self.source_name = "Steam Deck 原生背键 (" + path.rsplit("/", 1)[-1] + ")"
             self.mode = "armed"
@@ -447,29 +486,115 @@ class Engine:
             raise ValueError("请先录制或添加宏步骤")
         return copy.deepcopy(m)
 
-    def _device(self, ident):
-        devices = scan_devices()
-        d = next((d for d in devices if d["id"] == ident), None) if ident else (devices[0] if devices else None)
-        if not d:
-            raise ValueError("没有找到手柄输入设备。请在游戏模式运行，并在游戏中选择 Steam Virtual Gamepad。")
-        return d
-
     def _choose_source(self, ident):
-        d = self._device(ident)
-        self.source, self.source_name = d["id"], d["name"]
+        """Prefer a working native Deck source in Auto mode; retain evdev fallback."""
         self.held.clear()
         self.chord.clear()
+        self.source = None
+        self.native_session = None
+        if self.native_thread and self.native_thread.is_alive():
+            raise ValueError("上一轮输入监听正在退出，请稍候重试")
+        devices = scan_devices()
+        if ident == NATIVE_SOURCE or (not ident and (native_deck_paths() or not devices)):
+            try:
+                fd, path, initial = open_native_deck()
+                self.source_name = "Steam Deck 原生 HID (" + path.rsplit("/", 1)[-1] + ")"
+                return fd, initial
+            except (ValueError, OSError) as e:
+                if ident == NATIVE_SOURCE or not devices:
+                    raise ValueError(str(e)) from e
+        d = next((d for d in devices if d["id"] == ident), None) if ident else (devices[0] if devices else None)
+        if not d:
+            raise ValueError("没有找到所选输入手柄。请选择 Steam Deck 原生 HID，或运行输入诊断。")
+        self.source, self.source_name = d["id"], d["name"]
+        return None
+
+    def _activate_native(self, opened):
+        if opened is None:
+            return
+        fd, initial = opened
+        if self.mode == "idle":
+            os.close(fd)
+            return
+        session = object()
+        self.native_session = session
+        self.native_held = set(initial) & set(BUTTONS)
+        self.native_thread = threading.Thread(target=self._native_monitor, args=(fd, session), daemon=True)
+        try:
+            self.native_thread.start()
+        except BaseException:
+            os.close(fd)
+            self.stop(save_record=False)
+            raise
+
+    def _native_monitor(self, fd, session):
+        try:
+            last = time.monotonic()
+            while not self.shutdown.is_set() and self.native_session is session:
+                if time.monotonic() - last > 3:
+                    raise OSError("原生 HID 报告中断")
+                if not select.select([fd], [], [], 0.05)[0]:
+                    continue
+                try:
+                    data = os.read(fd, 64)
+                except BlockingIOError:
+                    continue
+                if not data:
+                    raise OSError("原生手柄已断开")
+                held = decode_native_buttons(data)
+                if held is None:
+                    continue
+                stamp = time.monotonic()
+                last = stamp
+                self.native_report(held, session, stamp)
+        except Exception as e:
+            with self.lock:
+                if self.native_session is session:
+                    self.stop(save_record=True)
+                    self.error = "原生输入已停止：" + str(e)
+        finally:
+            os.close(fd)
+
+    def native_report(self, held, session, stamp):
+        """Convert state-report edges to the same step recorder used by evdev."""
+        with self.lock:
+            if self.native_session is not session:
+                return
+            current = set(held) & set(BUTTONS)
+            previous = self.native_held
+            self.native_held = current
+            if self.mode == "countdown":
+                if stamp < self.rec_begin:
+                    return
+                self.mode = "recording"
+                self.held.clear()
+            # Release edges before press edges; all changes of one frame share a timestamp.
+            for button in BUTTONS:
+                if button in previous and button not in current:
+                    self.event(button, False, stamp)
+            for button in BUTTONS:
+                if button in current and button not in previous:
+                    self.event(button, True, stamp)
+            # A chord held across the countdown can still be used to stop.
+            if STOP.issubset(current) and not STOP.issubset(previous):
+                if self.mode == "recording":
+                    self._finish_record(trim=True)
+                elif self.mode in ("armed", "playing"):
+                    self.stop()
 
     def record(self, ident, delay):
         with self.lock:
             if self.mode != "idle":
                 raise ValueError("请先停止当前操作")
-            self._choose_source(ident)
+            # Validate before opening a device.
+            countdown = max(2, min(10, int(delay)))
+            opened = self._choose_source(ident)
             self.rec = []
             self.rec_last = None
             self.error = ""
-            self.rec_begin = time.monotonic() + max(2, min(10, int(delay)))
+            self.rec_begin = time.monotonic() + countdown
             self.mode = "countdown"
+            self._activate_native(opened)
 
     def _finish_record(self, trim=False):
         if trim:
@@ -478,6 +603,7 @@ class Engine:
                 self.rec.pop()
         self.mode = "idle"
         self.source = None
+        self.native_session = None
         self.held.clear()
         if self.rec:
             try:
@@ -503,11 +629,18 @@ class Engine:
                 raise ValueError("触发键无效")
             macro = self._get(macro_id)
             repeats, gap = self._options(repeats, gap)
-            self._choose_source(ident)
-            self._ensure_pad()
+            opened = self._choose_source(ident)
+            try:
+                self._ensure_pad()
+            except Exception:
+                if opened:
+                    os.close(opened[0])
+                self.source = None
+                raise
             self.arm_cfg = (macro, trigger, repeats, gap)
             self.mode = "armed"
             self.error = ""
+            self._activate_native(opened)
 
     @staticmethod
     def _options(repeats, gap):
@@ -523,10 +656,17 @@ class Engine:
                 raise ValueError("请先停止当前操作")
             macro = self._get(macro_id)
             repeats, gap = self._options(repeats, gap)
-            self._choose_source(ident)
-            self._ensure_pad()
+            opened = self._choose_source(ident)
+            try:
+                self._ensure_pad()
+            except Exception:
+                if opened:
+                    os.close(opened[0])
+                self.source = None
+                raise
             self.error = ""
             self._start_play(macro, repeats, gap, 3.0)
+            self._activate_native(opened)
 
     def _start_play(self, macro, repeats, gap, delay=0, back_key=""):
         # State transitions and the engine lock serialize all starts.
@@ -581,6 +721,7 @@ class Engine:
                 else:
                     self.mode = "idle"
                     self.source = None
+                    self.native_session = None
                     self._close_pad()
 
     def _close_pad(self):
@@ -595,6 +736,7 @@ class Engine:
         with self.lock:
             self.arm_cfg = None
             self.back_session = None
+            self.native_session = None
             self.back_cfg = {}
             self.pending_back = None
             self.cancel.set()
@@ -651,7 +793,7 @@ class Engine:
         try:
             while not self.shutdown.is_set():
                 with self.lock:
-                    if self.mode == "countdown" and time.monotonic() >= self.rec_begin:
+                    if self.mode == "countdown" and self.native_session is None and time.monotonic() >= self.rec_begin:
                         self.mode = "recording"
                         self.held.clear()
                     path = self.source
@@ -669,7 +811,7 @@ class Engine:
                                 except OSError:
                                     pass
                         except OSError as e:
-                            self._source_lost(e)
+                            self._source_lost(e, path)
                             continue
                 if fd is None:
                     self.shutdown.wait(0.05)
@@ -706,14 +848,16 @@ class Engine:
                 except BlockingIOError:
                     pass
                 except OSError as e:
-                    self._source_lost(e)
+                    self._source_lost(e, current)
         finally:
             if fd is not None:
                 os.close(fd)
 
-    def _source_lost(self, e):
+    def _source_lost(self, e, expected=None):
         with self.lock:
-            self.stop(save_record=False)
+            if expected is not None and self.source != expected:
+                return
+            self.stop(save_record=True)
             self.error = "输入设备错误：" + str(e)
 
     def status(self, revision=None):
@@ -736,6 +880,8 @@ class Engine:
             self.monitor.join(1)
         if self.back_thread:
             self.back_thread.join(1)
+        if self.native_thread:
+            self.native_thread.join(1)
         if self.worker:
             self.worker.join(2)
         with self.lock:
@@ -754,7 +900,27 @@ class Plugin:
         return self.engine.status(revision)
 
     async def devices(self):
-        return [{"id": d["id"], "name": d["name"]} for d in scan_devices()]
+        return [{"id": NATIVE_SOURCE, "name": "Steam Deck 原生 HID（推荐）"}] + [
+            {"id": d["id"], "name": d["name"]} for d in scan_devices()]
+
+    async def input_diagnostics(self):
+        def inspect():
+            paths = native_deck_paths()
+            devices = scan_devices()
+            fd = None
+            try:
+                fd, path, _ = open_native_deck()
+                raw = "原生 HID 已收到有效报告：" + path
+            except (OSError, ValueError) as e:
+                raw = str(e)
+            finally:
+                if fd is not None:
+                    os.close(fd)
+            return {"native": raw, "paths": paths, "evdev": [d["name"] for d in devices],
+                    "root": os.geteuid() == 0, "uinput": os.path.exists("/dev/uinput")}
+        if self.engine.mode != "idle":
+            return {"ok": False, "error": "请停止录制或回放后检查设备"}
+        return await asyncio.to_thread(self._run, inspect)
 
     async def save_macro(self, macro):
         return self._run(self.engine.save, macro)
@@ -763,10 +929,10 @@ class Plugin:
         return self._run(self.engine.delete, ident)
 
     async def start_record(self, device, delay):
-        return self._run(self.engine.record, device, delay)
+        return await asyncio.to_thread(self._run, self.engine.record, device, delay)
 
     async def arm_macro(self, device, macro_id, trigger, repeats, gap):
-        return self._run(self.engine.arm, device, macro_id, trigger, repeats, gap)
+        return await asyncio.to_thread(self._run, self.engine.arm, device, macro_id, trigger, repeats, gap)
 
     async def save_back_bindings(self, bindings):
         return self._run(self.engine.save_bindings, bindings)
@@ -775,7 +941,7 @@ class Plugin:
         return await asyncio.to_thread(self._run, self.engine.arm_back, bindings)
 
     async def play_macro(self, device, macro_id, repeats, gap):
-        return self._run(self.engine.play, device, macro_id, repeats, gap)
+        return await asyncio.to_thread(self._run, self.engine.play, device, macro_id, repeats, gap)
 
     async def stop(self):
         return self._run(self.engine.stop)

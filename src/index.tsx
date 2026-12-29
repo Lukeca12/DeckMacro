@@ -17,11 +17,13 @@ type State = {
   catalogRevision: string; macros: (Macro & { id: string })[];
 };
 type Device = { id: string; name: string };
+type Diagnostics = { native:string; paths:string[]; evdev:string[]; root:boolean; uinput:boolean };
 type Result<T = unknown> = { ok: boolean; data?: T; error?: string };
 
 type RemoteState = Omit<State, "macros"> & { macros: State["macros"] | null };
 const stateCall = callable<[string], RemoteState>("state");
 const devicesCall = callable<[], Device[]>("devices");
+const diagnosticsCall = callable<[], Result<Diagnostics>>("input_diagnostics");
 const saveCall = callable<[Macro], Result<Macro & {id: string}>>("save_macro");
 const deleteCall = callable<[string], Result>("delete_macro");
 const recordCall = callable<[string, number], Result>("start_record");
@@ -152,6 +154,7 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
 function Content(){
   const [status,setStatus]=useState<State|null>(null);
   const [devices,setDevices]=useState<Device[]>([]);
+  const [diagnostics,setDiagnostics]=useState<Diagnostics|null>(null);
   const [device,setDevice]=useState("");
   const [selected,setSelected]=useState("");
   const [editor,setEditor]=useState<Macro|null>(null);
@@ -201,6 +204,15 @@ function Content(){
       setDevices(ds);setDevice(prev=>ds.some(d=>d.id===prev)?prev:"");
     }catch(e){if(isMounted.current)setError(String(e));}
   }
+  async function diagnose(){
+    setBusy(true);setError("");
+    try{
+      const result=await diagnosticsCall();
+      if(!result.ok||!result.data)throw new Error(result.error||"诊断失败");
+      setDiagnostics(result.data);
+      await scan();
+    }catch(e){setError(String(e));}finally{setBusy(false);}
+  }
   useEffect(()=>{
     isMounted.current=true;void refresh();void scan();
     let checking=false;
@@ -233,7 +245,7 @@ function Content(){
   return <>
     <PanelSection>
       <Row><div style={{...block,borderLeft:`3px solid ${idle?"#6d879d":active==="recording"?"#fa7378":"#6fe2bc"}`}}>
-        <div style={pill}>DeckMacro · v0.2.0</div>
+        <div style={pill}>DeckMacro · v0.2.1</div>
         <div style={{fontSize:19,fontWeight:700,marginTop:5}}>{label}</div>
         {active==="countdown"&&<div>约 {status?.countdown} 秒后开始</div>}
         {active==="recording"&&<div>{status?.recordCount} 个动作 · L3 + R3 停止保存</div>}
@@ -286,12 +298,20 @@ function Content(){
     </PanelSection>
     <PanelSection title="录制">
       <Row><DropdownItem label="输入手柄" disabled={!idle||busy} selectedOption={device}
-        rgOptions={[option("","自动选择"),...devices.map(d=>option(d.id,`${d.name} (${d.id.split("/").pop()})`))]}
+        rgOptions={[option("","自动选择（优先原生 HID）"),option("native-deck","Steam Deck 原生 HID"),...devices.filter(d=>d.id!=="native-deck").map(d=>option(d.id,`${d.name} (${d.id.split("/").pop()})`))]}
         onChange={x=>setDevice(x.data)}/></Row>
       <Action disabled={!idle||busy} onClick={()=>void scan()}>刷新输入设备</Action>
+      <Action disabled={!idle||busy} onClick={()=>void diagnose()}>输入设备诊断</Action>
+      {diagnostics&&<Row><div style={block}>
+        <div style={{fontWeight:700,marginBottom:3}}>诊断结果</div>
+        <div style={subtle}>{diagnostics.native}</div>
+        <div style={subtle}>HID 节点：{diagnostics.paths.length?diagnostics.paths.join("、"):"未找到"}</div>
+        <div style={subtle}>evdev 手柄：{diagnostics.evdev.length?diagnostics.evdev.join("、"):"未找到"}</div>
+        <div style={subtle}>Root：{diagnostics.root?"是":"否"} · /dev/uinput：{diagnostics.uinput?"存在":"不存在"}</div>
+      </div></Row>}
       <Row><DropdownItem label="录制倒计时" disabled={!idle} selectedOption={recordDelay} rgOptions={[3,5,10].map(n=>option(n,`${n} 秒`))} onChange={x=>setRecordDelay(x.data)}/></Row>
       <Action disabled={!idle||busy} onClick={()=>void run(()=>recordCall(device,recordDelay),true)}>开始录制新宏</Action>
-      <Row><div style={subtle}>倒计时后返回游戏操作；同时按 L3 + R3 停止并保存。只录制标准手柄按钮、方向键和数字扳机。</div></Row>
+      <Row><div style={subtle}>建议选择 Steam Deck 原生 HID。倒计时后返回游戏操作，同时按 L3 + R3 停止保存。原生扳机录制为全按下/松开。</div></Row>
     </PanelSection>
     <PanelSection title="普通组合键 / 直接回放">
       <Row><DropdownItem label="游戏内触发键" disabled={!idle} selectedOption={trigger} rgOptions={TRIG.map(t=>option(t))} onChange={x=>setTrigger(x.data)}/></Row>

@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.1 — Native input detection and recording fix
+
+- Native Steam Deck HID supports digital button recording and ordinary combo/direct playback.
+- Auto input detection prefers native HID and falls back to evdev.
+- Added input diagnostics for HID reports, device nodes, evdev, root and uinput.
+- 24 automated tests pass; device-specific behavior remains unverified on physical hardware.
+
 ## v0.2.0 — Four native rear-button bindings (experimental)
 
 - Bind L4, L5, R4 and R5 independently to saved macros with individual repeat/gap settings.
