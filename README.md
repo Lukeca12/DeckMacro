@@ -1,0 +1,77 @@
+# DeckMacro 0.1.0 · Steam Deck 宏录制与逐步编辑器
+
+这是一个独立 Decky Loader 插件，不依赖罗技软件或 Steam Input 的宏编辑界面。中文界面，专为 Steam Deck 游戏模式的快捷访问菜单设计。
+
+**实验版提醒：** 前端已用 Decky 官方构建工具编译并通过 TypeScript 检查；录制、编辑数据、回放、循环、停止与 Linux ABI 已进行自动化模拟测试。开发环境没有 Steam Deck、SteamOS、/dev/input 或 /dev/uinput 真机设备，尚未进行硬件联调。请先在没有反作弊的单机游戏或控制器测试页面试用，不要用于违反游戏规则的场景。
+
+## 下载与安装（不需要自行编译）
+
+- [最新版插件 ZIP（固定直链）](https://raw.githubusercontent.com/Lukeca12/DeckMacro/main/releases/DeckMacro.zip)
+- [GitHub Releases 版本记录](https://github.com/Lukeca12/DeckMacro/releases)
+
+在 Decky → Settings → Developer → Install from URL 中可以粘贴固定直链安装。若 URL 安装失败，请先下载 ZIP 再选择 Install Plugin from ZIP File。更新前建议备份宏数据。
+
+1. 将 `DeckMacro-v0.1.0.zip` 复制到 Steam Deck 的 Downloads 文件夹。不要解压，也不要选择 source 源码包。
+2. 切换到 Gaming Mode（游戏模式），按 … 打开快捷菜单，选择 Decky 的插头图标。
+3. 进入 Decky 的齿轮设置，在 General 开启 Developer Mode（如果已经开启可跳过）。
+4. 进入 Developer，选 Install Plugin from ZIP File，浏览至 Downloads，选择本 ZIP 后确认。
+5. 返回 Decky 插件列表，打开 DeckMacro。若未出现，可重启 Steam Deck 后再试。
+
+该插件后端使用 Decky 的 _root 标志，是因为 Linux 输入设备和虚拟手柄的访问可能需要 root 权限。程序不使用网络、不安装额外包、不修改 SteamOS 的只读系统分区，不独占抓取手柄输入，也不记录键盘和鼠标。宏保存在 Decky 插件设置目录的 macros.json。
+
+## 第一次使用
+
+1. 先启动准备使用的单机游戏，再打开 DeckMacro，选择输入手柄“自动选择”或明确选择 Steam Virtual Gamepad / Xbox 类游戏手柄。刷新设备可查看列表。
+2. 点击“开始录制新宏”。快捷菜单会关闭，默认 3 秒后开始记录。
+3. 在游戏内按需要的手柄序列。录制第一条动作的延时为 0，后续动作保存相对于前一动作的时间差。
+4. 同时按下 L3 + R3（两个摇杆按键）停止并保存。不要把这组组合键用作宏内容；连续的结尾停止键会被移除。
+5. 打开插件，录制的宏会出现在“我的宏”列表，点击“编辑当前宏”。
+6. 编辑、保存后设置触发组合键（默认 L1 + R1）、循环次数（0 为无限）、循环间隔，然后启用游戏内快捷键；或直接选择 3 秒后回放。
+7. 再次按触发组合键可以取消当前回放；同时按 L3 + R3 停止并解除快捷键。也可以打开插件点停止。后端会松开虚拟手柄上仍按住的所有按钮。
+
+## 宏编辑规则
+
+每一步由“动作 / 按键 / 动作前延时（毫秒）”组成。例如：
+| 步骤 | 动作 | 延时 |
+|---|---|---|
+| 1 | A 按下 | 0 ms |
+| 2 | A 松开 | 80 ms |
+| 3 | X 按下 | 250 ms |
+| 4 | X 松开 | 60 ms |
+| 5 | 等待 | 500 ms |
+
+- 延时是动作执行前等待的时间，不是按住的时间。要让 A 保持 80ms，紧接着设置 A 松开、延时 80ms。
+- 组合键：先按下 A，再以 0ms 或指定延时按下 X，最后分别松开。
+- 支持改动作类型、改按键、改延时、插入前/后步骤、完整按键（按下+松开）、插入等待、复制步骤、删除步骤、前移/后移。
+- 支持宏重命名、创建、复制、删除以及持久化保存。
+- 一组宏最多 6000 步，总延时最多一小时；最多 100 组宏。
+- Linux 用户空间回放不是实时系统；毫秒是设置粒度，不保证物理输出没有任何抖动。
+
+## 当前支持与局限
+
+- 标准数字按钮：A/B/X/Y，L1/R1，L3/R3，View/Menu，方向键。
+- L2/R2 支持数字化阈值（适用的输入源），不保存模拟按压力；摇杆方向连续轨迹、触控板、陀螺仪、L4/L5/R4/R5 独立事件暂未支持。背键可尝试在 Steam Input 中映射到标准按钮。
+- 输入源必须暴露标准 Linux gamepad evdev 事件。Steam Deck 内置控制器由 Steam Input 转换的设备可能在游戏外不存在。个别游戏或 SteamOS 版本可能使用不同映射。
+- 回放使用独立的 Xbox 风格虚拟手柄，名字为 `DeckMacro Virtual Gamepad`。创建虚拟手柄的目的是不破坏原手柄的正常输入。部分游戏可能不接收第二个控制器；可尝试在 Steam 的控制器设置中调整控制器顺序，或者启动游戏之前先启用快捷键。重新排序后原手柄的游戏内角色可能变化，取决于游戏。
+- 快捷键不会屏蔽传入游戏的实体按键；请选择不与游戏冲突的组合键。
+- 不会自动按游戏绑定配置，也不会跨重启自动启用宏。需要用户明确启用。
+- 若输入设备断开、输入缓冲区溢出、插件卸载或回放异常，程序停止回放并释放虚拟按键。
+- 暂无真机兼容性保证。如无法录制，请返回游戏后刷新并手动选择正确的设备；如无法回放，请确认虚拟手柄出现、游戏支持该手柄，以及 /dev/uinput 对 Decky 后端可用。无需修改系统配置。若不能正常工作，关闭插件并在 Decky 设置中卸载。
+
+## 卸载
+
+先在插件中停止回放/解除快捷键，再进入 Decky 设置的插件管理，选择 DeckMacro 卸载。Decky 可能保留插件的设置文件（例如宏数据）。欲清除宏可先在插件中删除，或者备份后由本人删除对应设置目录。
+
+## 开发
+
+源码包包括 TypeScript、Python、依赖锁文件和自动化测试；安装包已包含 dist/index.js，无需在 Steam Deck 上安装 Node 或编译器。
+
+在源码目录中：
+```bash
+npm ci
+npm run typecheck
+npm run build
+python3 -m unittest -v test_engine.py
+```
+
+Decky API/界面参照官方开源模板规范：https://github.com/SteamDeckHomebrew/decky-plugin-template 。使用标准 Linux evdev 和 uinput，无第三方运行时 Python 包依赖。
