@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.3 — Legion Go S support and live recording
+
+- Read Legion Go S physical HID and InputPlumber virtual Deck HID (28de:12ff).
+- Keep the recording page open, showing current held keys, recent steps, delays, count and elapsed time.
+- Touch stop/save or cancel, with optional L3+R3 stop; add Steam UI input fallback.
+- Support Y1/Y2 independent rear-key bindings on Legion Go S.
+- 34 backend tests pass; physical-device and Steam UI compatibility not yet verified.
+
 ## v0.2.2 — Root permission and one-step tap
 
 - Use the Decky root manifest flag; show effective UID and all input nodes.

@@ -30,7 +30,7 @@ REVERSE = {v: k for k, v in {**KEYS, **EXTRA}.items()}
 TRIGGERS = {"L1+R1": {"L1", "R1"}, "View+Menu": {"View", "Menu"},
             "L1+Y": {"L1", "Y"}, "R1+X": {"R1", "X"}, "L3+Y": {"L3", "Y"}}
 STOP = {"L3", "R3"}
-BACK_KEYS = ("L4", "L5", "R4", "R5")
+BACK_KEYS = ("L4", "L5", "R4", "R5", "Y1", "Y2")
 # Valve Deck controller state report (type 0x09), documented by hid-steam.
 # Read only button bits; no keyboard, mouse, gyro, or touchpad capture.
 BACK_BITS = {"L4": (13, 1), "L5": (9, 7), "R4": (13, 2),
@@ -103,6 +103,64 @@ def native_deck_paths():
             continue
     return paths
 
+# Legion Go S hardware protocol (InputPlumber legion_go_s driver):
+# VID 1a86, PID e310/e311, USB gamepad interface 06, 32-byte state.
+LEGION_SOURCE = "native-legion"
+UI_SOURCE = "steam-menu"
+LEGION_BITS = {
+    "Right": (0, 7), "Left": (0, 6), "Down": (0, 5), "Up": (0, 4),
+    "R3": (0, 3), "L3": (0, 2), "R2": (1, 7), "R1": (1, 6),
+    "L2": (1, 5), "L1": (1, 4), "Y": (1, 3), "X": (1, 2),
+    "B": (1, 1), "A": (1, 0), "Menu": (2, 7), "View": (2, 6),
+    "Y2": (2, 1), "Y1": (2, 0),
+}
+
+def decode_legion_buttons(data):
+    if len(data) == 64:
+        # InputPlumber Deck-UHID target presents Legion Go S as 28de:12ff.
+        keys = decode_native_buttons(data)
+        if keys is None:
+            return None
+        return (keys - {"L4", "L5", "R4", "R5"}) | ({"Y1"} if "L4" in keys else set()) | ({"Y2"} if "R4" in keys else set())
+    if len(data) != 32:
+        return None
+    return {key for key, (offset, bit) in LEGION_BITS.items()
+            if data[offset] & (1 << bit)}
+
+def legion_paths():
+    paths = []
+    for node in sorted(glob.glob("/dev/hidraw*")):
+        try:
+            fd = os.open(node, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                info = bytearray(8)
+                fcntl.ioctl(fd, ioctl_code(2, "H", 3, 8), info, True)
+                _, vid, pid = struct.unpack("=IHH", info)
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
+        # InputPlumber's virtual target has no physical USB interface.
+        if (vid, pid) == (0x28de, 0x12ff):
+            paths.append(node)
+            continue
+        if vid != 0x1a86 or pid not in (0xe310, 0xe311):
+            continue
+        # Physical interfaces share VID/PID; only interface 06 is the gamepad.
+        dev = (Path("/sys/class/hidraw") / Path(node).name / "device").resolve()
+        for parent in (dev, *dev.parents):
+            try:
+                interface = int((parent / "bInterfaceNumber").read_text().strip(), 16)
+            except (OSError, ValueError):
+                continue
+            if interface == 6:
+                paths.append(node)
+            break
+    return paths
+
+def open_legion(timeout=1.5):
+    return probe_native(legion_paths(), decode_legion_buttons, "Legion Go S", timeout)
+
 def root_hint():
     return "" if os.geteuid() == 0 else "（Decky 后端未以 root 运行，请重启 Steam Deck 后重试）"
 
@@ -110,9 +168,11 @@ def open_native_deck(timeout=1.5):
     """Probe read-only; never write HID reports or grab an input device.
     Keep only the interface that actually sends Deck controller state packets.
     """
+    return probe_native(native_deck_paths(), decode_native_buttons, "Steam Deck", timeout)
+
+def probe_native(candidates, decoder, label, timeout):
     fds = {}
     selected = None
-    candidates = native_deck_paths()
     denied = []
     try:
         for path in candidates:
@@ -135,13 +195,13 @@ def open_native_deck(timeout=1.5):
                     os.close(fd)
                     del fds[fd]
                     continue
-                state = decode_native_buttons(data)
+                state = decoder(data)
                 if state is not None:
                     selected = fd
                     return fd, fds[fd], state
-        reason = ("没有找到 Valve 28DE:1205 HID 节点" if not candidates else
+        reason = ("没有找到 " + label + " 原生 HID 节点" if not candidates else
                   "; ".join(denied) if denied and not fds else
-                  "发现 " + ", ".join(candidates) + "，但未收到有效的 64 字节手柄状态报告")
+                  "发现 " + ", ".join(candidates) + "，但未收到有效的手柄状态报告")
         raise ValueError(reason + root_hint() + "。请在游戏模式中重试，或运行输入诊断。")
     finally:
         for fd in fds:
@@ -330,6 +390,11 @@ class Engine:
         self.native_session = None
         self.native_thread = None
         self.native_held = set()
+        self.native_decoder = decode_native_buttons
+        self.rec_recent = []
+        self.ui_record = False
+        self.rec_started = 0
+        self.rec_final_count = 0
         self.back_held = set()
         self.back_playing = ""
         self.pending_back = None
@@ -445,7 +510,21 @@ class Engine:
                 config[key] = (self._get(binding["macroId"]), binding["repeats"], binding["gap"])
             if not config:
                 raise ValueError("请至少绑定一个非空宏")
-            fd, path, initial = open_native_deck()
+            is_legion = bool(legion_paths()) or any(k in config for k in ("Y1", "Y2"))
+            if is_legion:
+                config = {k:v for k,v in config.items() if k in ("Y1", "Y2")}
+                if not config:
+                    raise ValueError("Legion Go S 请绑定 Y1/Y2")
+                fd, path, initial = open_legion()
+                decoder = decode_legion_buttons
+                label = "Legion Go S"
+            else:
+                config = {k:v for k,v in config.items() if k in BACK_BITS}
+                if not config:
+                    raise ValueError("Steam Deck 请绑定 L4/L5/R4/R5")
+                fd, path, initial = open_native_deck()
+                decoder = decode_deck_report
+                label = "Steam Deck"
             try:
                 self._ensure_pad()
             except Exception:
@@ -454,12 +533,12 @@ class Engine:
             session = object()
             self.back_session = session
             self.back_cfg = config
-            self.back_held = set(initial) & set(BACK_BITS)
+            self.back_held = set(initial) & (set(BACK_KEYS) | STOP)
             self.source = None
-            self.source_name = "Steam Deck 原生背键 (" + path.rsplit("/", 1)[-1] + ")"
+            self.source_name = label + " 原生背键 (" + path.rsplit("/", 1)[-1] + ")"
             self.mode = "armed"
             self.error = ""
-            self.back_thread = threading.Thread(target=self._back_monitor, args=(fd, session), daemon=True)
+            self.back_thread = threading.Thread(target=self._back_monitor, args=(fd, session, decoder), daemon=True)
             try:
                 self.back_thread.start()
             except Exception:
@@ -467,7 +546,7 @@ class Engine:
                 self.stop()
                 raise
 
-    def _back_monitor(self, fd, session):
+    def _back_monitor(self, fd, session, decoder):
         try:
             last_report = time.monotonic()
             while not self.shutdown.is_set() and self.back_session is session:
@@ -481,7 +560,7 @@ class Engine:
                     continue
                 if not data:
                     raise OSError("原生手柄已断开")
-                held = decode_deck_report(data)
+                held = decoder(data)
                 if held is not None:
                     last_report = time.monotonic()
                     self.back_report(held, session)
@@ -529,6 +608,16 @@ class Engine:
         if self.native_thread and self.native_thread.is_alive():
             raise ValueError("上一轮输入监听正在退出，请稍候重试")
         devices = scan_devices()
+        self.native_decoder = decode_native_buttons
+        if ident == LEGION_SOURCE or (not ident and legion_paths()):
+            try:
+                fd, path, initial = open_legion()
+                self.native_decoder = decode_legion_buttons
+                self.source_name = "Legion Go S 原生 HID (" + path.rsplit("/", 1)[-1] + ")"
+                return fd, initial
+            except (ValueError, OSError):
+                if ident == LEGION_SOURCE:
+                    raise
         if ident == NATIVE_SOURCE or (not ident and (native_deck_paths() or not devices)):
             try:
                 fd, path, initial = open_native_deck()
@@ -553,7 +642,7 @@ class Engine:
         session = object()
         self.native_session = session
         self.native_held = set(initial) & set(BUTTONS)
-        self.native_thread = threading.Thread(target=self._native_monitor, args=(fd, session), daemon=True)
+        self.native_thread = threading.Thread(target=self._native_monitor, args=(fd, session, self.native_decoder), daemon=True)
         try:
             self.native_thread.start()
         except BaseException:
@@ -561,11 +650,11 @@ class Engine:
             self.stop(save_record=False)
             raise
 
-    def _native_monitor(self, fd, session):
+    def _native_monitor(self, fd, session, decoder):
         try:
             last = time.monotonic()
             while not self.shutdown.is_set() and self.native_session is session:
-                if time.monotonic() - last > 3:
+                if time.monotonic() - last > 3 and self.mode in ("armed", "playing"):
                     raise OSError("原生 HID 报告中断")
                 if not select.select([fd], [], [], 0.05)[0]:
                     continue
@@ -575,7 +664,7 @@ class Engine:
                     continue
                 if not data:
                     raise OSError("原生手柄已断开")
-                held = decode_native_buttons(data)
+                held = decoder(data)
                 if held is None:
                     continue
                 stamp = time.monotonic()
@@ -622,19 +711,47 @@ class Engine:
                 raise ValueError("请先停止当前操作")
             # Validate before opening a device.
             countdown = max(2, min(10, int(delay)))
-            opened = self._choose_source(ident)
+            self.ui_record = ident == UI_SOURCE
+            if self.ui_record:
+                self.source = None
+                self.source_name = "Steam 菜单按键（备用录制）"
+                self.held.clear()
+                opened = None
+            else:
+                opened = self._choose_source(ident)
             self.rec = []
+            self.rec_recent = []
+            self.rec_final_count = 0
+            self.record_id = None
             self.rec_last = None
             self.error = ""
             self.rec_begin = time.monotonic() + countdown
+            self.rec_started = self.rec_begin
             self.mode = "countdown"
             self._activate_native(opened)
+
+    def ui_event_batch(self, events):
+        with self.lock:
+            if not self.ui_record or self.mode not in ("countdown", "recording"):
+                return
+            if not isinstance(events, list) or len(events) > 128:
+                raise ValueError("输入事件批次无效")
+            for e in events:
+                if (not isinstance(e, dict) or e.get("button") not in BUTTONS
+                    or type(e.get("down")) is not bool or type(e.get("stamp")) not in (int, float)
+                    or not 0 <= e["stamp"] <= 1e12):
+                    raise ValueError("输入事件格式无效")
+                if self.mode == "recording":
+                    self.event(e["button"], e["down"], e["stamp"]/1000.0)
 
     def _finish_record(self, trim=False):
         if trim:
             # Remove only the final stop-chord presses, which aren't macro actions.
             while self.rec and self.rec[-1]["action"] == "down" and self.rec[-1]["button"] in STOP:
                 self.rec.pop()
+        self.rec_recent = copy.deepcopy(self.rec[-40:])
+        self.rec_final_count = len(self.rec)
+        self.ui_record = False
         self.mode = "idle"
         self.source = None
         self.native_session = None
@@ -791,6 +908,7 @@ class Engine:
             self.back_cfg = {}
             self.pending_back = None
             self.cancel.set()
+            self.ui_record = False
             if self.mode == "recording" and save_record:
                 self._finish_record()
             elif self.mode != "playing":
@@ -844,7 +962,7 @@ class Engine:
         try:
             while not self.shutdown.is_set():
                 with self.lock:
-                    if self.mode == "countdown" and self.native_session is None and time.monotonic() >= self.rec_begin:
+                    if self.mode == "countdown" and time.monotonic() >= self.rec_begin:
                         self.mode = "recording"
                         self.held.clear()
                     path = self.source
@@ -915,7 +1033,11 @@ class Engine:
         with self.lock:
             return {"mode": self.mode, "error": self.error, "recordedId": self.record_id,
                     "countdown": max(0, round(self.rec_begin-time.monotonic(), 1)) if self.mode == "countdown" else 0,
-                    "recordCount": len(self.rec), "progress": self.play_progress,
+                    "recordCount": len(self.rec) if self.mode in ("countdown", "recording") else self.rec_final_count,
+                    "recordSteps": copy.deepcopy(self.rec[-40:] if self.mode in ("countdown", "recording") else self.rec_recent),
+                    "recordHeld": sorted(self.held) if self.mode == "recording" else [],
+                    "recordElapsed": max(0, round((time.monotonic()-self.rec_started)*1000)) if self.mode == "recording" else 0,
+                    "progress": self.play_progress,
                     "source": self.source_name,
                     "armedTrigger": self.arm_cfg[1] if self.arm_cfg else "",
                     "backArmed": self.back_session is not None,
@@ -951,23 +1073,24 @@ class Plugin:
         return self.engine.status(revision)
 
     async def devices(self):
-        return [{"id": NATIVE_SOURCE, "name": "Steam Deck 原生 HID（推荐）"}] + [
+        return [{"id": LEGION_SOURCE, "name": "Legion Go S 原生 HID", "available": bool(legion_paths())}, {"id": NATIVE_SOURCE, "name": "Steam Deck 原生 HID"}] + [
             {"id": d["id"], "name": d["name"]} for d in scan_devices()]
 
     async def input_diagnostics(self):
         def inspect():
             paths = native_deck_paths()
+            legion = legion_paths()
             devices = scan_devices()
             fd = None
             try:
-                fd, path, _ = open_native_deck()
-                raw = "原生 HID 已收到有效报告：" + path
+                fd, path, _ = open_legion() if legion else open_native_deck()
+                raw = ("Legion Go S" if legion else "Steam Deck") + " 原生 HID 已收到有效报告：" + path
             except (OSError, ValueError) as e:
                 raw = str(e)
             finally:
                 if fd is not None:
                     os.close(fd)
-            return {"native": raw, "paths": paths, "evdev": [d["name"] for d in devices],
+            return {"native": raw, "paths": paths + legion, "legionPaths": legion, "evdev": [d["name"] for d in devices],
                     "root": os.geteuid() == 0, "uid": os.geteuid(),
                     "hidNodes": sorted(glob.glob("/dev/hidraw*")),
                     "eventNodes": sorted(glob.glob("/dev/input/event*")),
@@ -981,6 +1104,9 @@ class Plugin:
 
     async def delete_macro(self, ident):
         return self._run(self.engine.delete, ident)
+
+    async def ui_record_events(self, events):
+        return self._run(self.engine.ui_event_batch, events)
 
     async def start_record(self, device, delay):
         return await asyncio.to_thread(self._run, self.engine.record, device, delay)
@@ -996,6 +1122,11 @@ class Plugin:
 
     async def play_macro(self, device, macro_id, repeats, gap):
         return await asyncio.to_thread(self._run, self.engine.play, device, macro_id, repeats, gap)
+
+    async def cancel_record(self):
+        if self.engine.mode not in ("countdown", "recording"):
+            return {"ok": False, "error": "没有进行中的录制"}
+        return self._run(self.engine.stop, False)
 
     async def stop(self):
         return self._run(self.engine.stop)

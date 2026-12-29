@@ -1,8 +1,8 @@
-# DeckMacro 0.2.2 · Steam Deck 宏录制与逐步编辑器
+# DeckMacro 0.2.3 · Steam Deck 宏录制与逐步编辑器
 
-这是一个独立 Decky Loader 插件，不依赖罗技软件或 Steam Input 的宏编辑界面。中文界面，专为 Steam Deck 游戏模式的快捷访问菜单设计。
+这是一个独立 Decky Loader 插件，不依赖罗技软件或 Steam Input 的宏编辑界面。中文界面，适用于 Steam Deck 与 Legion Go S 的游戏模式的快捷访问菜单设计。
 
-**实验版提醒：** 前端已用 Decky 官方构建工具编译并通过 TypeScript 检查；29 项自动化测试覆盖录制、编辑数据、回放、循环、原生背键报文解析、四键独立绑定、急停、切换和 Linux ABI。开发环境没有 Steam Deck、SteamOS、/dev/input、/dev/hidraw 或 /dev/uinput 真机设备，尚未进行硬件联调。请先在没有反作弊的单机游戏或控制器测试页面试用，不要用于违反游戏规则的场景。
+**实验版提醒：** 前端已用 Decky 官方构建工具编译并通过 TypeScript 检查；34 项自动化测试覆盖录制、编辑数据、回放、循环、原生背键报文解析、四键独立绑定、急停、切换和 Linux ABI。开发环境没有 Steam Deck、SteamOS、/dev/input、/dev/hidraw 或 /dev/uinput 真机设备，尚未进行硬件联调。请先在没有反作弊的单机游戏或控制器测试页面试用，不要用于违反游戏规则的场景。
 
 ## 下载与安装（不需要自行编译）
 
@@ -22,13 +22,23 @@
 
 ## 第一次使用
 
-1. 先启动准备使用的单机游戏，再打开 DeckMacro，建议选择输入手柄「Steam Deck 原生 HID」。自动选择优先尝试原生 HID，失败时回退到 evdev 手柄。刷新设备可查看列表。
-2. 点击“开始录制新宏”。快捷菜单会关闭，默认 3 秒后开始记录。
-3. 在游戏内按需要的手柄序列。录制第一条动作的延时为 0，后续动作保存相对于前一动作的时间差。
+1. 先启动准备使用的单机游戏，再打开 DeckMacro，建议选择与掌机匹配的原生 HID 或自动模式。自动选择优先尝试原生 HID，失败时回退到 evdev 手柄。刷新设备可查看列表。
+2. 点击“开始录制新宏”。留在插件实时录制页面，默认 3 秒后开始记录。
+3. 在实时录制页面按需要的手柄序列。录制第一条动作的延时为 0，后续动作保存相对于前一动作的时间差。
 4. 同时按下 L3 + R3（两个摇杆按键）停止并保存。不要把这组组合键用作宏内容；连续的结尾停止键会被移除。
 5. 打开插件，录制的宏会出现在“我的宏”列表，点击“编辑当前宏”。
 6. 编辑、保存后设置触发组合键（默认 L1 + R1）、循环次数（0 为无限）、循环间隔，然后启用游戏内快捷键；或直接选择 3 秒后回放。
 7. 再次按触发组合键可以取消当前回放；同时按 L3 + R3 停止并解除快捷键。也可以打开插件点停止。后端会松开虚拟手柄上仍按住的所有按钮。
+
+## v0.2.3：Legion Go S 与实时录制
+
+- 支持 Legion Go S 的原生游戏手柄 HID（1a86:e310/e311，USB 接口 06）及 InputPlumber Deck-UHID 虚拟手柄（28de:12ff），自动选择优先探测 Legion Go S，再尝试 Steam Deck 与 evdev。
+- 录制不再自动关闭 Decky。倒计时后在实时录制页面显示按键状态、最近 40 条按下/松开动作、动作前延时、累计步骤。
+- 触摸屏「停止并保存」或 L3+R3 保存；触摸屏「取消录制」放弃；已保存后可直接进入编辑器。
+- 如果原生或 evdev 不产生事件，选择「Steam 菜单按键（备用录制）」：仅在实时页面接收 Steam UI 的按键事件，按键可用性与 Steam UI 版本有关，不能用于后台快捷键。
+- Legion Go S 显示 Y1/Y2 两个独立背键绑定（原生或虚拟 HID）；Steam Deck 仍保留四背键。
+- 仅只读访问输入设备，不修改 InputPlumber、SteamOS 或手柄固件。
+- 参考协议：https://github.com/ShadowBlip/InputPlumber/tree/main/src/drivers/legion_go_s 以及 https://github.com/ShadowBlip/InputPlumber/blob/main/src/input/target/steam_deck_uhid.rs 。尚未经实机验证。
 
 ## v0.2.2：root 权限与单步触发
 

@@ -1,22 +1,23 @@
 import { useEffect, useRef, useState } from "react";
-import { ButtonItem, DropdownItem, PanelSection, PanelSectionRow, TextField, Navigation } from "@decky/ui";
+import { ButtonItem, DropdownItem, PanelSection, PanelSectionRow, TextField, Navigation, Focusable, GamepadEvent } from "@decky/ui";
 import { callable, definePlugin, toaster } from "@decky/api";
 
 type Step = { button: string; action: "down" | "up" | "wait" | "tap"; delay: number; hold?: number };
 type Macro = { id?: string; name: string; steps: Step[] };
-type BackKey = "L4" | "L5" | "R4" | "R5";
+type BackKey = "L4" | "L5" | "R4" | "R5" | "Y1" | "Y2";
 type BackBinding = { macroId: string; repeats: number; gap: number };
 type BackBindings = Partial<Record<BackKey,BackBinding>>;
-const BACK_KEYS: BackKey[] = ["L4","L5","R4","R5"];
+const DECK_KEYS: BackKey[] = ["L4","L5","R4","R5"];
+const LEGION_KEYS: BackKey[] = ["Y1","Y2"];
 const blankBinding = ():BackBinding => ({macroId:"",repeats:1,gap:250});
 type State = {
   mode: "idle" | "countdown" | "recording" | "armed" | "playing";
-  error: string; recordedId: string | null; countdown: number; recordCount: number;
+  error: string; recordedId: string | null; countdown: number; recordCount: number; recordSteps: Step[]; recordHeld: string[]; recordElapsed: number;
   progress: number; source: string; armedTrigger: string;
   backArmed: boolean; backPlaying: string; backBindings: BackBindings;
   catalogRevision: string; macros: (Macro & { id: string })[];
 };
-type Device = { id: string; name: string };
+type Device = { id: string; name: string; available?: boolean };
 type Diagnostics = { native:string; paths:string[]; evdev:string[]; root:boolean; uid:number; hidNodes:string[]; eventNodes:string[]; uinput:boolean };
 type Result<T = unknown> = { ok: boolean; data?: T; error?: string };
 
@@ -26,6 +27,9 @@ const devicesCall = callable<[], Device[]>("devices");
 const diagnosticsCall = callable<[], Result<Diagnostics>>("input_diagnostics");
 const saveCall = callable<[Macro], Result<Macro & {id: string}>>("save_macro");
 const deleteCall = callable<[string], Result>("delete_macro");
+type UIEdge = {button:string;down:boolean;stamp:number};
+const uiEventsCall = callable<[UIEdge[]], Result>("ui_record_events");
+const cancelRecordCall = callable<[], Result>("cancel_record");
 const recordCall = callable<[string, number], Result>("start_record");
 const armCall = callable<[string, string, string, number, number], Result>("arm_macro");
 const saveBackCall = callable<[BackBindings],Result<BackBindings>>("save_back_bindings");
@@ -145,6 +149,7 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
   </>;
 }
 
+const UI_BUTTONS:Record<number,string> = {1:"A",2:"B",3:"X",4:"Y",5:"L1",6:"R1",7:"L2",8:"R2",9:"Up",10:"Down",11:"Left",12:"Right",13:"View",14:"Menu",15:"L3",16:"R3"};
 function Content(){
   const [status,setStatus]=useState<State|null>(null);
   const [devices,setDevices]=useState<Device[]>([]);
@@ -159,6 +164,13 @@ function Content(){
   const [repeats,setRepeats]=useState(1);
   const [gap,setGap]=useState(250);
   const [recordDelay,setRecordDelay]=useState(3);
+  const [recordView,setRecordView]=useState(false);
+  const [cancelled,setCancelled]=useState(false);
+  const pendingEdges=useRef<Promise<unknown>>(Promise.resolve());
+  const localHeld=useRef(new Set<string>());
+  const recordingRef=useRef(false);
+  const statusRef=useRef<State|null>(null);
+  const pollBusy=useRef(false);
   const [error,setError]=useState("");
   const [busy,setBusy]=useState(false);
   const [confirmDelete,setConfirmDelete]=useState(false);
@@ -175,7 +187,7 @@ function Content(){
       if(!isMounted.current||request!==requestVersion.current)return;
       if(remote.macros)catalog.current={revision:remote.catalogRevision,macros:remote.macros};
       const s:State={...remote,macros:catalog.current.macros};
-      setStatus(s);
+      setStatus(s);statusRef.current=s;
       if(!bindingsLoaded.current){
         setBindings(s.backBindings??{});
         bindingsLoaded.current=true;
@@ -195,7 +207,7 @@ function Content(){
   async function scan(){
     try{
       const ds=await devicesCall();if(!isMounted.current)return;
-      setDevices(ds);setDevice(prev=>ds.some(d=>d.id===prev)?prev:"");
+      setDevices(ds);setDevice(prev=>ds.some(d=>d.id===prev)||prev==="steam-menu"?prev:"");
     }catch(e){if(isMounted.current)setError(String(e));}
   }
   async function diagnose(){
@@ -209,8 +221,12 @@ function Content(){
   }
   useEffect(()=>{
     isMounted.current=true;void refresh();void scan();
-    let checking=false;
-    const timer=window.setInterval(async()=>{if(checking)return;checking=true;try{await refresh();}finally{checking=false;}},1000);
+    let last=0;
+    const timer=window.setInterval(async()=>{
+      const fast=recordingRef.current||statusRef.current?.mode==="recording"||statusRef.current?.mode==="countdown";
+      if(pollBusy.current||(!fast&&Date.now()-last<1000))return;
+      pollBusy.current=true;last=Date.now();try{await refresh();}finally{pollBusy.current=false;}
+    },200);
     return ()=>{isMounted.current=false;window.clearInterval(timer);};
   },[]);
   async function run(fn:()=>Promise<Result>,close=false){
@@ -225,9 +241,12 @@ function Content(){
   const active=status?.mode??"idle";
   const idle=active==="idle";
   const macro=status?.macros.find(m=>m.id===selected);
-  const binding=bindings[bindingKey]??blankBinding();
+  const isLegion=devices.some(d=>d.id==="native-legion"?d.available:/legion go s/i.test(d.name)) || diagnostics?.native.startsWith("Legion Go S") || device==="native-legion";
+  const BACK_KEYS=isLegion?LEGION_KEYS:DECK_KEYS;
+  const chosenBindingKey=BACK_KEYS.includes(bindingKey)?bindingKey:BACK_KEYS[0];
+  const binding=bindings[chosenBindingKey]??blankBinding();
   const boundCount=BACK_KEYS.filter(k=>bindings[k]?.macroId).length;
-  const cleanBindings=Object.fromEntries(BACK_KEYS.filter(k=>bindings[k]?.macroId).map(k=>[k,bindings[k]])) as BackBindings;
+  const cleanBindings=Object.fromEntries([...DECK_KEYS,...LEGION_KEYS].filter(k=>bindings[k]?.macroId).map(k=>[k,bindings[k]])) as BackBindings;
   const changeBinding=(key:BackKey,patch:Partial<BackBinding>)=>setBindings(old=>{
     const next={...(old[key]??blankBinding()),...patch};
     const out={...old};
@@ -235,25 +254,92 @@ function Content(){
     return out;
   });
   const label={idle:"待机",countdown:"准备录制",recording:"录制中",armed:"快捷键已启用",playing:"回放中"}[active];
+  async function startRecording(){
+    setBusy(true);setError("");setCancelled(false);localHeld.current.clear();
+    pendingEdges.current=Promise.resolve();
+    try{
+      const r=await recordCall(device,recordDelay);
+      if(!r.ok)throw new Error(r.error||"开始录制失败");
+      recordingRef.current=true;setRecordView(true);
+      await refresh();
+    }catch(e){setError(String(e));toast(String(e));}finally{setBusy(false);}
+  }
+  async function finishRecording(discard=false){
+    setBusy(true);recordingRef.current=false;
+    try{
+      await pendingEdges.current;
+      const r=await (discard?cancelRecordCall():stopCall());
+      if(!r.ok)throw new Error(r.error||"停止失败");
+      setCancelled(discard);
+      await refresh();
+    }catch(e){setError(String(e));}
+    finally{setBusy(false);}
+  }
+  const recordActive=active==="countdown"||active==="recording";
+  function capture(evt:GamepadEvent,down:boolean){
+    evt.preventDefault();evt.stopPropagation();
+    if(statusRef.current?.mode!=="recording"||!statusRef.current?.source.includes("Steam 菜单按键")||busy)return;
+    const button=UI_BUTTONS[evt.detail?.button];
+    if(!button||evt.detail?.is_repeat||localHeld.current.has(button)===down)return;
+    if(down)localHeld.current.add(button);else localHeld.current.delete(button);
+    const edge={button,down,stamp:performance.now()};
+    pendingEdges.current=pendingEdges.current.then(async()=>{
+      const r=await uiEventsCall([edge]);
+      if(!r.ok)throw new Error(r.error||"输入上传失败");
+    }).catch(e=>setError(String(e)));
+  }
+  const consume=(e:GamepadEvent)=>{e.preventDefault();e.stopPropagation();};
+  if(recordView||recordActive){
+    const recSteps=status?.recordSteps??[];
+    const count=status?.recordCount??0;
+    const saved=status?.macros.find(m=>m.id===status?.recordedId);
+    if(!recordActive&&recordingRef.current)recordingRef.current=false;
+    return <>
+      <PanelSection title="实时录制">
+        <Row><div style={{...block,borderLeft:`3px solid ${recordActive?"#ff7075":"#6fe2bc"}`}}>
+          <div style={{fontSize:19,fontWeight:700}}>{active==="countdown"?`准备中 · ${Math.ceil(status?.countdown??0)}s`:active==="recording"?"● 正在录制":cancelled?"已取消":saved?"录制已保存":"录制已结束"}</div>
+          <div style={subtle}>{status?.source||"正在连接输入设备"}</div>
+          <div style={{fontSize:20,marginTop:8,fontWeight:600}}>{count} 个动作 {active==="recording"&&` · ${((status?.recordElapsed??0)/1000).toFixed(1)}s`}</div>
+        </div></Row>
+        {(error||status?.error)&&<Row><div style={{color:"#ffaaaa"}}>{error||status?.error}</div></Row>}
+        {recordActive?<Row><Focusable preferredFocus onButtonDown={e=>capture(e,true)} onButtonUp={e=>capture(e,false)} onOKButton={consume} onCancelButton={consume} onSecondaryButton={consume} onOptionsButton={consume} onGamepadDirection={consume} onActivate={e=>{e.preventDefault();e.stopPropagation();}} onCancel={e=>{e.preventDefault();e.stopPropagation();}} style={{width:"100%",...block}}>
+          <div style={subtle}>按手柄任意支持的按键。使用触摸屏停止，或同时按 L3 + R3。录制期间尽量保持焦点在此区域。</div>
+          <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:5,margin:"12px 0"}}>
+            {BTN.map(b=><div key={b} style={{padding:"7px 1px",textAlign:"center",borderRadius:5,fontWeight:600,background:status?.recordHeld?.includes(b)?"#4f9e79":"#293745",color:"white"}}>{btnLabel(b)}</div>)}
+          </div>
+          <div style={subtle}>{count===0?"等待第一次按键…":"最近录制的动作（最多 40 条）"}</div>
+          <div style={{maxHeight:240,overflowY:"auto",marginTop:6}}>
+            {recSteps.slice().reverse().map((s,i)=><div key={count-i} style={{display:"flex",justifyContent:"space-between",padding:"5px 0",borderBottom:"1px solid #344657",fontSize:13}}><span>{count-i}. {stepsLabel(s)}</span><span>{s.delay}ms</span></div>)}
+          </div>
+          <div style={{display:"flex",gap:6,marginTop:12}}>
+            <button tabIndex={-1} disabled={busy} onPointerUp={()=>void finishRecording(false)} style={{flex:1,padding:"11px 4px",background:"#397aa2",color:"white",border:0,borderRadius:6}}>停止并保存</button>
+            <button tabIndex={-1} disabled={busy} onPointerUp={()=>void finishRecording(true)} style={{flex:1,padding:"11px 4px",background:"#394857",color:"white",border:0,borderRadius:6}}>取消录制</button>
+          </div>
+        </Focusable></Row>:<>
+          {recSteps.slice().reverse().map((s,i)=><Row key={count-i}><div style={{...block,display:"flex",justifyContent:"space-between",width:"100%"}}><span>{count-i}. {stepsLabel(s)}</span><span>{s.delay} ms</span></div></Row>)}
+          {saved&&<Action onClick={()=>{setRecordView(false);setEditor(saved);}}>查看 / 编辑录制结果</Action>}
+          <Action onClick={()=>{setRecordView(false);setError("");}}>返回宏列表</Action>
+        </>}
+      </PanelSection>
+    </>;
+  }
   if(editor)return <Editor macro={editor} onBack={()=>setEditor(null)} onSaved={id=>{setEditor(null);setSelected(id);void refresh();}}/>;
   return <>
     <PanelSection>
-      <Row><div style={{...block,borderLeft:`3px solid ${idle?"#6d879d":active==="recording"?"#fa7378":"#6fe2bc"}`}}>
-        <div style={pill}>DeckMacro · v0.2.2</div>
+      <Row><div style={{...block,borderLeft:`3px solid ${idle?"#6d879d":"#6fe2bc"}`}}>
+        <div style={pill}>DeckMacro · v0.2.3</div>
         <div style={{fontSize:19,fontWeight:700,marginTop:5}}>{label}</div>
-        {active==="countdown"&&<div>约 {status?.countdown} 秒后开始</div>}
-        {active==="recording"&&<div>{status?.recordCount} 个动作 · L3 + R3 停止保存</div>}
         {active==="armed"&&<div>{status?.backArmed?"背键绑定已启用":status?.armedTrigger+" 触发"} · L3 + R3 解除</div>}
         {active==="playing"&&<div>{status?.backPlaying?status.backPlaying+" · ":""}当前步骤 {status?.progress} · L3 + R3 停止</div>}
         <div style={subtle}>{status?.source||"未选择输入设备"}</div>
       </div></Row>
       {(error||status?.error)&&<Row><div style={{fontSize:12,color:"#ffb6b6"}}>{error||status?.error}</div></Row>}
-      {!idle&&<Action disabled={busy} onClick={()=>void run(()=>stopCall())}>{active==="recording"?"停止录制并保存":"停止 / 解除快捷键"}</Action>}
+      {!idle&&<Action disabled={busy} onClick={()=>void run(()=>stopCall())}>停止 / 解除快捷键</Action>}
     </PanelSection>
-    <PanelSection title="四个背键绑定">
+    <PanelSection title={isLegion?"Legion Go S · 两个背键绑定":"Steam Deck · 四个背键绑定"}>
       <Row><div style={block}>
-        <div style={{fontWeight:700,fontSize:15}}>{boundCount} / 4 已分配</div>
-        <div style={subtle}>选择各背键对应的宏，保存后启用。直接监听 Steam Deck 原生按钮，无需 Steam Input 重映射。</div>
+        <div style={{fontWeight:700,fontSize:15}}>{boundCount} / {BACK_KEYS.length} 已分配</div>
+        <div style={subtle}>选择各背键对应的宏，保存后启用。直接监听设备原生按钮，无需 Steam Input 重映射。</div>
       </div></Row>
       {BACK_KEYS.map(k=><Row key={k}>
         <DropdownItem label={k} description={bindings[k]?.macroId?`循环 ${bindings[k]?.repeats===0?"无限":bindings[k]?.repeats} 次 · 间隔 ${bindings[k]?.gap} ms`:"未绑定"}
@@ -264,11 +350,11 @@ function Content(){
       </Row>)}
       {boundCount>0&&<>
         <Row><DropdownItem label="编辑哪个背键的回放参数" disabled={!idle||busy}
-          selectedOption={bindingKey} rgOptions={BACK_KEYS.map(k=>option(k))} onChange={v=>setBindingKey(v.data)}/></Row>
-        <NumberEntry label={bindingKey+" 循环（0 = 无限）"} value={binding.repeats} set={n=>changeBinding(bindingKey,{repeats:n})} max={100} disabled={!idle||!binding.macroId}/>
-        <NumberEntry label={bindingKey+" 循环间隔（毫秒）"} value={binding.gap} set={n=>changeBinding(bindingKey,{gap:n})} max={60000} disabled={!idle||!binding.macroId}/>
+          selectedOption={chosenBindingKey} rgOptions={BACK_KEYS.map(k=>option(k))} onChange={v=>setBindingKey(v.data)}/></Row>
+        <NumberEntry label={chosenBindingKey+" 循环（0 = 无限）"} value={binding.repeats} set={n=>changeBinding(chosenBindingKey,{repeats:n})} max={100} disabled={!idle||!binding.macroId}/>
+        <NumberEntry label={chosenBindingKey+" 循环间隔（毫秒）"} value={binding.gap} set={n=>changeBinding(chosenBindingKey,{gap:n})} max={60000} disabled={!idle||!binding.macroId}/>
       </>}
-      <Action disabled={!idle||busy||!status} onClick={()=>void run(()=>saveBackCall(cleanBindings))}>保存四个背键配置</Action>
+      <Action disabled={!idle||busy||!status} onClick={()=>void run(()=>saveBackCall(cleanBindings))}>保存背键配置</Action>
       <Action disabled={!idle||busy||boundCount===0} onClick={()=>void run(()=>armBackCall(cleanBindings),true)}>保存并启用背键</Action>
       <Row><div style={subtle}>再次按同一背键可停止当前宏；按另一个已绑定的背键会安全切换。L3 + R3 停止全部并解除。配置会保存，但重启后需重新启用。</div></Row>
       <Row><div style={subtle}>如游戏本身给背键分配了动作，建议先在 Steam Input 中取消这些背键的游戏映射，避免同时执行原动作。</div></Row>
@@ -292,7 +378,7 @@ function Content(){
     </PanelSection>
     <PanelSection title="录制">
       <Row><DropdownItem label="输入手柄" disabled={!idle||busy} selectedOption={device}
-        rgOptions={[option("","自动选择（优先原生 HID）"),option("native-deck","Steam Deck 原生 HID"),...devices.filter(d=>d.id!=="native-deck").map(d=>option(d.id,`${d.name} (${d.id.split("/").pop()})`))]}
+        rgOptions={[option("","自动选择（优先原生 HID）"),option("native-legion","Legion Go S 原生 HID"),option("native-deck","Steam Deck 原生 HID"),option("steam-menu","Steam 菜单按键（备用录制）"),...devices.filter(d=>!d.id.startsWith("native-")).map(d=>option(d.id,`${d.name} (${d.id.split("/").pop()})`))]}
         onChange={x=>setDevice(x.data)}/></Row>
       <Action disabled={!idle||busy} onClick={()=>void scan()}>刷新输入设备</Action>
       <Action disabled={!idle||busy} onClick={()=>void diagnose()}>输入设备诊断</Action>
@@ -307,15 +393,15 @@ function Content(){
         {!diagnostics.root&&<div style={{color:"#ffd595"}}>后端未获得 root 权限，请重启 Steam Deck 后重试。</div>}
       </div></Row>}
       <Row><DropdownItem label="录制倒计时" disabled={!idle} selectedOption={recordDelay} rgOptions={[3,5,10].map(n=>option(n,`${n} 秒`))} onChange={x=>setRecordDelay(x.data)}/></Row>
-      <Action disabled={!idle||busy} onClick={()=>void run(()=>recordCall(device,recordDelay),true)}>开始录制新宏</Action>
-      <Row><div style={subtle}>建议选择 Steam Deck 原生 HID。倒计时后返回游戏操作，同时按 L3 + R3 停止保存。原生扳机录制为全按下/松开。</div></Row>
+      <Action disabled={!idle||busy} onClick={()=>void startRecording()}>开始录制新宏</Action>
+      <Row><div style={subtle}>Legion Go S 请选择原生 HID 或自动选择。录制时留在实时录制界面；若无事件，可改为 Steam 菜单按键备用录制。</div></Row>
     </PanelSection>
     <PanelSection title="普通组合键 / 直接回放">
       <Row><DropdownItem label="游戏内触发键" disabled={!idle} selectedOption={trigger} rgOptions={TRIG.map(t=>option(t))} onChange={x=>setTrigger(x.data)}/></Row>
       <NumberEntry label="循环次数（0 = 无限）" value={repeats} set={setRepeats} max={100} disabled={!idle}/>
       <NumberEntry label="循环间隔（毫秒）" value={gap} set={setGap} max={60000} disabled={!idle}/>
-      <Action disabled={!idle||!macro?.steps.length||busy} onClick={()=>void run(()=>armCall(device,selected,trigger,repeats,gap),true)}>启用游戏内快捷键</Action>
-      <Action disabled={!idle||!macro?.steps.length||busy} onClick={()=>void run(()=>playCall(device,selected,repeats,gap),true)}>3 秒后直接回放</Action>
+      <Action disabled={!idle||!macro?.steps.length||busy||device==="steam-menu"} onClick={()=>void run(()=>armCall(device,selected,trigger,repeats,gap),true)}>启用游戏内快捷键</Action>
+      <Action disabled={!idle||!macro?.steps.length||busy} onClick={()=>void run(()=>playCall(device==="steam-menu"?"":device,selected,repeats,gap),true)}>3 秒后直接回放</Action>
       <Row><div style={subtle}>再次按触发组合键可取消本轮回放。L3 + R3 紧急停止并解除。宏通过虚拟手柄输出，个别游戏可能需调整控制器顺序。自动选择模式找不到输入设备时，只允许最多 60 秒的有限直接回放，需从插件停止。</div></Row>
     </PanelSection>
   </>;
