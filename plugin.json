@@ -1,10 +1,17 @@
 {
   "name": "DeckMacro",
   "author": "DeckMacro",
-  "flags": ["_root"],
+  "flags": [
+    "root"
+  ],
   "api_version": 1,
   "publish": {
-    "tags": ["controller", "macro", "utility"],
+    "tags": [
+      "controller",
+      "macro",
+      "utility",
+      "root"
+    ],
     "description": "Record, edit and replay controller button sequences with millisecond delays."
   }
 }

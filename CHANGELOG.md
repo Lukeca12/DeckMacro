@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.2 — Root permission and one-step tap
+
+- Use the Decky root manifest flag; show effective UID and all input nodes.
+- Fall back to read-only HID raw identity ioctl when sysfs does not identify the Deck.
+- Add editable tap steps with independent pre-delay and hold duration.
+- Allow short finite direct playback without input monitoring in Auto mode; require UI stop.
+- 29 automated tests pass; real hardware remains unverified.
+
 ## v0.2.1 — Native input detection and recording fix
 
 - Native Steam Deck HID supports digital button recording and ordinary combo/direct playback.

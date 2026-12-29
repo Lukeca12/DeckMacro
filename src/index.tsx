@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ButtonItem, DropdownItem, PanelSection, PanelSectionRow, TextField, Navigation } from "@decky/ui";
 import { callable, definePlugin, toaster } from "@decky/api";
 
-type Step = { button: string; action: "down" | "up" | "wait"; delay: number };
+type Step = { button: string; action: "down" | "up" | "wait" | "tap"; delay: number; hold?: number };
 type Macro = { id?: string; name: string; steps: Step[] };
 type BackKey = "L4" | "L5" | "R4" | "R5";
 type BackBinding = { macroId: string; repeats: number; gap: number };
@@ -17,7 +17,7 @@ type State = {
   catalogRevision: string; macros: (Macro & { id: string })[];
 };
 type Device = { id: string; name: string };
-type Diagnostics = { native:string; paths:string[]; evdev:string[]; root:boolean; uinput:boolean };
+type Diagnostics = { native:string; paths:string[]; evdev:string[]; root:boolean; uid:number; hidNodes:string[]; eventNodes:string[]; uinput:boolean };
 type Result<T = unknown> = { ok: boolean; data?: T; error?: string };
 
 type RemoteState = Omit<State, "macros"> & { macros: State["macros"] | null };
@@ -37,10 +37,10 @@ const BTN = ["A","B","X","Y","L1","R1","L2","R2","L3","R3","View","Menu","Up","D
 const TRIG = ["L1+R1","View+Menu","L1+Y","R1+X","L3+Y"];
 const DISPLAY: Record<string,string> = {Up:"↑",Down:"↓",Left:"←",Right:"→",View:"View",Menu:"Menu"};
 const btnLabel = (b:string) => DISPLAY[b] || b;
-const duration = (s: Step[]) => s.reduce((n,x) => n+x.delay,0);
-const blank = (): Step => ({button:"A", action:"down", delay:100});
+const duration = (s: Step[]) => s.reduce((n,x) => n+x.delay+(x.action==="tap"?(x.hold??80):0),0);
+const blank = (): Step => ({button:"A", action:"tap", delay:100,hold:80});
 const stepsLabel = (s: Step) => s.action === "wait" ? "等待" :
-  `${btnLabel(s.button)} ${s.action === "down" ? "按下" : "松开"}`;
+  `${btnLabel(s.button)} ${s.action === "tap" ? `触发 · 按住 ${s.hold??80} ms` : s.action === "down" ? "按下" : "松开"}`;
 const option = (v:string|number, label?:string) => ({data:v,label:label ?? String(v)});
 const toast = (body:string) => toaster.toast({title:"DeckMacro",body});
 const block = {padding:"9px 10px",borderRadius:7,background:"#172331",color:"#dfe8f1"};
@@ -52,14 +52,14 @@ function Row({children}:{children:React.ReactNode}) {return <PanelSectionRow>{ch
 function Action({children,onClick,disabled=false}:{children:React.ReactNode;onClick:()=>void;disabled?:boolean}) {
   return <Row><ButtonItem layout="below" onClick={onClick} disabled={disabled}>{children}</ButtonItem></Row>;
 }
-function NumberEntry({label,value,set,max,disabled=false}:{label:string;value:number;set:(n:number)=>void;max:number;disabled?:boolean}) {
+function NumberEntry({label,value,set,max,min=0,disabled=false}:{label:string;value:number;set:(n:number)=>void;max:number;min?:number;disabled?:boolean}) {
   const [raw,setRaw] = useState(String(value));
   useEffect(()=>setRaw(String(value)),[value]);
-  const invalid = !Number.isInteger(num(raw)) || num(raw)>max;
+  const invalid = !Number.isInteger(num(raw)) || num(raw)>max || num(raw)<min;
   return <Row><TextField label={label} value={raw} disabled={disabled}
-    mustBeNumeric onChange={e=>{const v=e.currentTarget.value;setRaw(v);const n=num(v);if(Number.isInteger(n)&&n>=0&&n<=max)set(n);}}
+    mustBeNumeric onChange={e=>{const v=e.currentTarget.value;setRaw(v);const n=num(v);if(Number.isInteger(n)&&n>=min&&n<=max)set(n);}}
     onBlur={()=>setRaw(String(value))}
-    description={invalid ? `请输入 0–${max}；无效值不会保存` : undefined}/></Row>;
+    description={invalid ? `请输入 ${min}–${max}；无效值不会保存` : undefined}/></Row>;
 }
 
 function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:string)=>void}) {
@@ -88,13 +88,6 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
     const next=draft.steps.filter((_,i)=>i!==selected);
     setSteps(next);setSelected(Math.max(0,Math.min(selected,next.length-1)));
   }
-  function addPair(){
-    const at=current?selected+1:0;
-    const next=[...draft.steps];
-    const button=current?.button??"A";
-    next.splice(at,0,{button,action:"down",delay:100},{button,action:"up",delay:80});
-    setSteps(next);setSelected(at);
-  }
   async function save(){
     setBusy(true);setError("");
     try {
@@ -108,7 +101,7 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
   return <>
     <PanelSection title="宏编辑器">
       <Row><div style={block}><div style={{fontSize:20,fontWeight:700}}>{draft.steps.length} 步 · {(duration(draft.steps)/1000).toFixed(3)} s</div>
-       <div style={subtle}>{dirty||!macro.id?"尚未保存":"已保存"} · 延时指动作前等待时间</div></div></Row>
+       <div style={subtle}>{dirty||!macro.id?"尚未保存":"已保存"} · 延时指动作前等待时间；触发会自动按下再松开</div></div></Row>
       <Row><TextField label="宏名称" value={draft.name} onChange={e=>{const name=e.currentTarget.value;setDraft(d=>({...d,name}));}}/></Row>
       {held.size>0&&<Row><div style={{...subtle,color:"#ffd595"}}>末尾仍按住：{[...held].map(btnLabel).join("、")}。回放结束会自动松开。</div></Row>}
       {error&&<Row><div style={{color:"#ffaaaa"}}>{error}</div></Row>}
@@ -132,9 +125,10 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
       <Row><DropdownItem label="跳到步骤" selectedOption={selected} rgOptions={draft.steps.map((s,i)=>option(i,`${i+1}. ${stepsLabel(s)} · ${s.delay} ms`))} onChange={x=>setSelected(x.data)}/></Row></>}
     </PanelSection>
     {current&&<PanelSection title={`编辑步骤 ${selected+1}`}>
-      <Row><DropdownItem label="动作" selectedOption={current.action} rgOptions={[option("down","按下"),option("up","松开"),option("wait","仅等待")]} onChange={x=>update({action:x.data})}/></Row>
+      <Row><DropdownItem label="动作" selectedOption={current.action} rgOptions={[option("tap","触发（按下再松开）"),option("down","按下"),option("up","松开"),option("wait","仅等待")]} onChange={x=>update({action:x.data,...(x.data==="tap"?{hold:current.hold??80}:{})})}/></Row>
       {current.action!=="wait"&&<Row><DropdownItem label="按键" selectedOption={current.button} rgOptions={BTN.map(b=>option(b,btnLabel(b)))} onChange={x=>update({button:x.data})}/></Row>}
       <NumberEntry label="动作前延时（毫秒）" value={current.delay} set={n=>update({delay:n})} max={600000}/>
+      {current.action==="tap"&&<NumberEntry key={selected} label="触发按住时间（毫秒）" value={current.hold??80} set={n=>update({hold:n})} min={1} max={600000}/>}
       <Action onClick={()=>update({delay:Math.max(0,current.delay-10)})}>延时 −10 ms</Action>
       <Action onClick={()=>update({delay:Math.min(600000,current.delay+10)})}>延时 +10 ms</Action>
       <Action onClick={()=>swap(selected-1)} disabled={selected===0}>向前移动一步</Action>
@@ -145,7 +139,7 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
     <PanelSection title="插入动作">
       <Action onClick={()=>insert("before",blank())} disabled={draft.steps.length>=6000}>在当前步骤前插入</Action>
       <Action onClick={()=>insert("after",blank())} disabled={draft.steps.length>=6000}>在当前步骤后插入</Action>
-      <Action onClick={addPair} disabled={draft.steps.length>=5999}>插入一次完整按键（按下 + 松开）</Action>
+      <Action onClick={()=>insert("after",{button:current?.button??"A",action:"tap",delay:100,hold:80})} disabled={draft.steps.length>=6000}>添加触发（按下再松开）</Action>
       <Action onClick={()=>insert("after",{button:"A",action:"wait",delay:1000})} disabled={draft.steps.length>=6000}>插入等待 1000 ms</Action>
     </PanelSection>
   </>;
@@ -245,7 +239,7 @@ function Content(){
   return <>
     <PanelSection>
       <Row><div style={{...block,borderLeft:`3px solid ${idle?"#6d879d":active==="recording"?"#fa7378":"#6fe2bc"}`}}>
-        <div style={pill}>DeckMacro · v0.2.1</div>
+        <div style={pill}>DeckMacro · v0.2.2</div>
         <div style={{fontSize:19,fontWeight:700,marginTop:5}}>{label}</div>
         {active==="countdown"&&<div>约 {status?.countdown} 秒后开始</div>}
         {active==="recording"&&<div>{status?.recordCount} 个动作 · L3 + R3 停止保存</div>}
@@ -306,8 +300,11 @@ function Content(){
         <div style={{fontWeight:700,marginBottom:3}}>诊断结果</div>
         <div style={subtle}>{diagnostics.native}</div>
         <div style={subtle}>HID 节点：{diagnostics.paths.length?diagnostics.paths.join("、"):"未找到"}</div>
+        <div style={subtle}>系统 HID 节点：{diagnostics.hidNodes?.join("、")||"无"}</div>
+        <div style={subtle}>系统 event 节点：{diagnostics.eventNodes?.join("、")||"无"}</div>
         <div style={subtle}>evdev 手柄：{diagnostics.evdev.length?diagnostics.evdev.join("、"):"未找到"}</div>
-        <div style={subtle}>Root：{diagnostics.root?"是":"否"} · /dev/uinput：{diagnostics.uinput?"存在":"不存在"}</div>
+        <div style={subtle}>Root：{diagnostics.root?"是":"否"}（UID {diagnostics.uid}） · /dev/uinput：{diagnostics.uinput?"存在":"不存在"}</div>
+        {!diagnostics.root&&<div style={{color:"#ffd595"}}>后端未获得 root 权限，请重启 Steam Deck 后重试。</div>}
       </div></Row>}
       <Row><DropdownItem label="录制倒计时" disabled={!idle} selectedOption={recordDelay} rgOptions={[3,5,10].map(n=>option(n,`${n} 秒`))} onChange={x=>setRecordDelay(x.data)}/></Row>
       <Action disabled={!idle||busy} onClick={()=>void run(()=>recordCall(device,recordDelay),true)}>开始录制新宏</Action>
@@ -319,7 +316,7 @@ function Content(){
       <NumberEntry label="循环间隔（毫秒）" value={gap} set={setGap} max={60000} disabled={!idle}/>
       <Action disabled={!idle||!macro?.steps.length||busy} onClick={()=>void run(()=>armCall(device,selected,trigger,repeats,gap),true)}>启用游戏内快捷键</Action>
       <Action disabled={!idle||!macro?.steps.length||busy} onClick={()=>void run(()=>playCall(device,selected,repeats,gap),true)}>3 秒后直接回放</Action>
-      <Row><div style={subtle}>再次按触发组合键可取消本轮回放。L3 + R3 紧急停止并解除。宏通过虚拟手柄输出，个别游戏可能需调整控制器顺序。</div></Row>
+      <Row><div style={subtle}>再次按触发组合键可取消本轮回放。L3 + R3 紧急停止并解除。宏通过虚拟手柄输出，个别游戏可能需调整控制器顺序。自动选择模式找不到输入设备时，只允许最多 60 秒的有限直接回放，需从插件停止。</div></Row>
     </PanelSection>
   </>;
 }

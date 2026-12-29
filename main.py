@@ -84,7 +84,27 @@ def native_deck_paths():
                     paths.append(node)
         except OSError:
             continue
+    # Some systems expose /dev/hidraw but not the matching sysfs class.
+    # Ask the kernel for the raw device identity instead of guessing by name.
+    for node in sorted(glob.glob("/dev/hidraw*")):
+        if node in paths:
+            continue
+        try:
+            fd = os.open(node, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                info = bytearray(8)
+                fcntl.ioctl(fd, ioctl_code(2, "H", 0x03, len(info)), info, True)
+                _, vendor, product = struct.unpack("=IHH", info)
+                if (vendor, product) == (0x28DE, 0x1205):
+                    paths.append(node)
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
     return paths
+
+def root_hint():
+    return "" if os.geteuid() == 0 else "（Decky 后端未以 root 运行，请重启 Steam Deck 后重试）"
 
 def open_native_deck(timeout=1.5):
     """Probe read-only; never write HID reports or grab an input device.
@@ -122,7 +142,7 @@ def open_native_deck(timeout=1.5):
         reason = ("没有找到 Valve 28DE:1205 HID 节点" if not candidates else
                   "; ".join(denied) if denied and not fds else
                   "发现 " + ", ".join(candidates) + "，但未收到有效的 64 字节手柄状态报告")
-        raise ValueError(reason + "。请在游戏模式中重试，或运行输入诊断。")
+        raise ValueError(reason + root_hint() + "。请在游戏模式中重试，或运行输入诊断。")
     finally:
         for fd in fds:
             if fd != selected:
@@ -259,18 +279,32 @@ def validate_macro(obj):
         raise ValueError("步骤数量超过限制")
     steps = []
     total = 0
+    held = set()
     for s in raw:
         if not isinstance(s, dict):
             raise ValueError("步骤格式错误")
         action = s.get("action")
         delay = s.get("delay")
-        if action not in ("down", "up", "wait") or type(delay) is not int or not 0 <= delay <= MAX_DELAY:
+        if action not in ("down", "up", "wait", "tap") or type(delay) is not int or not 0 <= delay <= MAX_DELAY:
             raise ValueError("动作或延时无效 (0–600000 ms)")
         button = s.get("button", "A")
         if action != "wait" and button not in BUTTONS:
             raise ValueError("不支持的按键")
         total += delay
-        steps.append({"action": action, "button": button if action != "wait" else "A", "delay": delay})
+        step = {"action": action, "button": button if action != "wait" else "A", "delay": delay}
+        if action == "tap":
+            hold = s.get("hold", 80)
+            if type(hold) is not int or not 1 <= hold <= MAX_DELAY:
+                raise ValueError("触发按住时间应为 1–600000 ms")
+            if button in held:
+                raise ValueError("触发前请先松开已按住的 " + button)
+            step["hold"] = hold
+            total += hold
+        elif action == "down":
+            held.add(button)
+        elif action == "up":
+            held.discard(button)
+        steps.append(step)
     if total > MAX_DURATION:
         raise ValueError("宏时长不能超过一小时")
     return {"id": ident, "name": name, "steps": steps}
@@ -505,7 +539,7 @@ class Engine:
                     raise ValueError(str(e)) from e
         d = next((d for d in devices if d["id"] == ident), None) if ident else (devices[0] if devices else None)
         if not d:
-            raise ValueError("没有找到所选输入手柄。请选择 Steam Deck 原生 HID，或运行输入诊断。")
+            raise ValueError("没有找到所选输入手柄。" + root_hint() + "请选择 Steam Deck 原生 HID，或运行输入诊断。")
         self.source, self.source_name = d["id"], d["name"]
         return None
 
@@ -656,7 +690,17 @@ class Engine:
                 raise ValueError("请先停止当前操作")
             macro = self._get(macro_id)
             repeats, gap = self._options(repeats, gap)
-            opened = self._choose_source(ident)
+            try:
+                opened = self._choose_source(ident)
+            except ValueError as e:
+                if ident or repeats == 0:
+                    raise
+                runtime = sum(s["delay"] + s.get("hold", 0) for s in macro["steps"]) * repeats + max(0, repeats-1)*gap
+                if runtime > 60000:
+                    raise ValueError("未找到急停手柄；仅允许自动模式下不超过 60 秒的有限直接回放") from e
+                self.source = None
+                self.source_name = "无实体输入监听（请用插件停止按钮）"
+                opened = None
             try:
                 self._ensure_pad()
             except Exception:
@@ -689,7 +733,14 @@ class Engine:
                     deadline += step["delay"]/1000.0
                     if self.cancel.wait(max(0, deadline-time.monotonic())):
                         return
-                    if step["action"] != "wait":
+                    if step["action"] == "tap":
+                        pad.action(step["button"], True)
+                        # Preserve the requested hold even if an earlier action ran late.
+                        deadline = max(deadline, time.monotonic()) + step["hold"]/1000.0
+                        if self.cancel.wait(max(0, deadline-time.monotonic())):
+                            return
+                        pad.action(step["button"], False)
+                    elif step["action"] != "wait":
                         pad.action(step["button"], step["action"] == "down")
                     self.play_progress = i + 1
                 pad.release()
@@ -917,7 +968,10 @@ class Plugin:
                 if fd is not None:
                     os.close(fd)
             return {"native": raw, "paths": paths, "evdev": [d["name"] for d in devices],
-                    "root": os.geteuid() == 0, "uinput": os.path.exists("/dev/uinput")}
+                    "root": os.geteuid() == 0, "uid": os.geteuid(),
+                    "hidNodes": sorted(glob.glob("/dev/hidraw*")),
+                    "eventNodes": sorted(glob.glob("/dev/input/event*")),
+                    "uinput": os.path.exists("/dev/uinput")}
         if self.engine.mode != "idle":
             return {"ok": False, "error": "请停止录制或回放后检查设备"}
         return await asyncio.to_thread(self._run, inspect)
