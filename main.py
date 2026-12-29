@@ -30,6 +30,68 @@ REVERSE = {v: k for k, v in {**KEYS, **EXTRA}.items()}
 TRIGGERS = {"L1+R1": {"L1", "R1"}, "View+Menu": {"View", "Menu"},
             "L1+Y": {"L1", "Y"}, "R1+X": {"R1", "X"}, "L3+Y": {"L3", "Y"}}
 STOP = {"L3", "R3"}
+BACK_KEYS = ("L4", "L5", "R4", "R5")
+# Valve Deck controller state report (type 0x09), documented by hid-steam.
+# Only read the six button bits needed for invocation/emergency stop.
+BACK_BITS = {"L4": (13, 1), "L5": (9, 7), "R4": (13, 2),
+             "R5": (10, 0), "L3": (10, 6), "R3": (11, 2)}
+
+def decode_deck_report(data):
+    if len(data) != 64 or data[:3] != b"\x01\x00\x09":
+        return None
+    return {key for key, (offset, bit) in BACK_BITS.items()
+            if data[offset] & (1 << bit)}
+
+def native_deck_paths():
+    """Only Valve's built-in Deck controller VID/PID, not unrelated HID devices."""
+    paths = []
+    for item in sorted(Path("/sys/class/hidraw").glob("hidraw*")):
+        try:
+            lines = (item / "device" / "uevent").read_text().splitlines()
+            ident = next((line[7:] for line in lines if line.startswith("HID_ID=")), "")
+            parts = ident.split(":")
+            if len(parts) == 3 and int(parts[1], 16) == 0x28DE and int(parts[2], 16) == 0x1205:
+                paths.append("/dev/" + item.name)
+        except (OSError, ValueError):
+            continue
+    return paths
+
+def open_native_deck(timeout=1.5):
+    """Probe read-only; never write HID reports or grab an input device.
+    Keep only the interface that actually sends Deck controller state packets.
+    """
+    fds = {}
+    selected = None
+    try:
+        for path in native_deck_paths():
+            try:
+                fds[os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)] = path
+            except OSError:
+                continue
+        end = time.monotonic() + timeout
+        while fds and time.monotonic() < end:
+            ready, _, _ = select.select(list(fds), [], [], max(0, end-time.monotonic()))
+            for fd in ready:
+                try:
+                    data = os.read(fd, 64)
+                    if not data:
+                        raise OSError("device disconnected")
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    os.close(fd)
+                    del fds[fd]
+                    continue
+                state = decode_deck_report(data)
+                if state is not None:
+                    selected = fd
+                    return fd, fds[fd], state
+        raise ValueError("未收到 Steam Deck 原生手柄报告。请在游戏模式中开启插件，并检查 SteamOS 兼容性。")
+    finally:
+        for fd in fds:
+            if fd != selected:
+                os.close(fd)
+
 VIRTUAL_NAME = "DeckMacro Virtual Gamepad"
 MAX_STEPS = 6000
 MAX_DELAY = 600000
@@ -192,6 +254,14 @@ class Engine:
         self.error = ""
         self.mode = "idle"
         self.arm_cfg = None
+        self.back_cfg = {}
+        self.back_session = None
+        self.back_thread = None
+        self.back_held = set()
+        self.back_playing = ""
+        self.pending_back = None
+        self.bindings_path = self.path.with_name("back_bindings.json")
+        self.bindings = {}
         self.rec = []
         self.rec_begin = 0
         self.rec_last = None
@@ -209,6 +279,13 @@ class Engine:
             self.load_failed = True
         else:
             self.load_failed = False
+        self.bindings_load_failed = False
+        try:
+            if self.bindings_path.exists():
+                self.bindings = self._validate_bindings(json.loads(self.bindings_path.read_text()), allow_missing=True)
+        except Exception as e:
+            self.bindings_load_failed = True
+            self.error = "背键绑定文件无法读取，已保留原文件：" + str(e)
         if start_monitor:
             self.monitor = threading.Thread(target=self._monitor, daemon=True)
             self.monitor.start()
@@ -242,6 +319,127 @@ class Engine:
             if self.mode != "idle":
                 raise ValueError("请先停止录制或回放")
             self._persist([m for m in self.macros if m["id"] != ident])
+            self.bindings = {k: v for k, v in self.bindings.items() if v["macroId"] != ident}
+
+    def _validate_bindings(self, bindings, allow_missing=False):
+        if not isinstance(bindings, dict) or set(bindings) - set(BACK_KEYS):
+            raise ValueError("背键绑定格式无效")
+        output = {}
+        for key, item in bindings.items():
+            if not isinstance(item, dict):
+                raise ValueError("背键绑定格式无效")
+            macro_id = item.get("macroId")
+            if not macro_id:
+                continue
+            if not isinstance(macro_id, str):
+                raise ValueError("宏 ID 无效")
+            exists = any(m["id"] == macro_id for m in self.macros)
+            if not exists:
+                if allow_missing:
+                    continue
+                raise ValueError(key + " 绑定的宏不存在")
+            repeats, gap = self._options(item.get("repeats", 1), item.get("gap", 250))
+            output[key] = {"macroId": macro_id, "repeats": repeats, "gap": gap}
+        return output
+
+    def save_bindings(self, bindings):
+        with self.lock:
+            if self.mode != "idle":
+                raise ValueError("请先解除快捷键")
+            if self.bindings_load_failed:
+                raise ValueError("背键绑定文件损坏；请先备份并修复 back_bindings.json")
+            result = self._validate_bindings(bindings)
+            self.bindings_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.bindings_path.with_suffix(".tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(result, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.bindings_path)
+            self.bindings = result
+            return copy.deepcopy(result)
+
+    def arm_back(self, bindings=None):
+        with self.lock:
+            if self.mode != "idle":
+                raise ValueError("请先停止当前操作")
+            if self.back_thread and self.back_thread.is_alive():
+                raise ValueError("上一轮背键监听正在退出，请稍后再试")
+            if bindings is not None:
+                self.save_bindings(bindings)
+            config = {}
+            for key, binding in self.bindings.items():
+                config[key] = (self._get(binding["macroId"]), binding["repeats"], binding["gap"])
+            if not config:
+                raise ValueError("请至少绑定一个非空宏")
+            fd, path, initial = open_native_deck()
+            try:
+                self._ensure_pad()
+            except Exception:
+                os.close(fd)
+                raise
+            session = object()
+            self.back_session = session
+            self.back_cfg = config
+            self.back_held = initial
+            self.source = None
+            self.source_name = "Steam Deck 原生背键 (" + path.rsplit("/", 1)[-1] + ")"
+            self.mode = "armed"
+            self.error = ""
+            self.back_thread = threading.Thread(target=self._back_monitor, args=(fd, session), daemon=True)
+            try:
+                self.back_thread.start()
+            except Exception:
+                os.close(fd)
+                self.stop()
+                raise
+
+    def _back_monitor(self, fd, session):
+        try:
+            last_report = time.monotonic()
+            while not self.shutdown.is_set() and self.back_session is session:
+                if time.monotonic() - last_report > 3:
+                    raise OSError("原生手柄报告中断，请重新启用背键")
+                if not select.select([fd], [], [], 0.1)[0]:
+                    continue
+                try:
+                    data = os.read(fd, 64)
+                except BlockingIOError:
+                    continue
+                if not data:
+                    raise OSError("原生手柄已断开")
+                held = decode_deck_report(data)
+                if held is not None:
+                    last_report = time.monotonic()
+                    self.back_report(held, session)
+        except Exception as e:
+            with self.lock:
+                if self.back_session is session:
+                    self.stop()
+                    self.error = "背键监听停止：" + str(e)
+        finally:
+            os.close(fd)
+
+    def back_report(self, held, session):
+        with self.lock:
+            if self.back_session is not session or self.mode not in ("armed", "playing"):
+                return
+            pressed = held - self.back_held
+            self.back_held = set(held)
+            if pressed and STOP.issubset(held):
+                self.stop()
+                return
+            # Deterministic priority for keys pressed in a single report.
+            key = next((k for k in BACK_KEYS if k in pressed and k in self.back_cfg), None)
+            if not key:
+                return
+            macro, repeats, gap = self.back_cfg[key]
+            if self.mode == "armed":
+                self._start_play(macro, repeats, gap, back_key=key)
+            else:
+                # Same key toggles off; another key switches after releasing the old macro's keys.
+                self.pending_back = None if key == self.back_playing else (macro, repeats, gap, key)
+                self.cancel.set()
 
     def _get(self, ident):
         m = next((m for m in self.macros if m["id"] == ident), None)
@@ -330,12 +528,12 @@ class Engine:
             self.error = ""
             self._start_play(macro, repeats, gap, 3.0)
 
-    def _start_play(self, macro, repeats, gap, delay=0):
-        if self.worker and self.worker.is_alive():
-            return
+    def _start_play(self, macro, repeats, gap, delay=0, back_key=""):
+        # State transitions and the engine lock serialize all starts.
         self.cancel.clear()
         self.mode = "playing"
         self.play_progress = 0
+        self.back_playing = back_key
         pad = self.pad
         self.worker = threading.Thread(target=self._play, args=(pad, macro, repeats, gap, delay), daemon=True)
         self.worker.start()
@@ -363,14 +561,23 @@ class Engine:
             with self.lock:
                 self.error = "回放失败：" + str(e)
                 self.arm_cfg = None
+                self.back_session = None
+                self.back_cfg = {}
+                self.pending_back = None
         finally:
             try:
                 pad.release()
             except Exception:
                 pass
             with self.lock:
-                if self.arm_cfg and not self.shutdown.is_set():
+                self.back_playing = ""
+                if (self.arm_cfg or self.back_session is not None) and not self.shutdown.is_set():
                     self.mode = "armed"
+                    pending, self.pending_back = self.pending_back, None
+                    if pending and self.back_session is not None:
+                        macro, repeats, gap, key = pending
+                        self.worker = None
+                        self._start_play(macro, repeats, gap, back_key=key)
                 else:
                     self.mode = "idle"
                     self.source = None
@@ -387,6 +594,9 @@ class Engine:
     def stop(self, save_record=True):
         with self.lock:
             self.arm_cfg = None
+            self.back_session = None
+            self.back_cfg = {}
+            self.pending_back = None
             self.cancel.set()
             if self.mode == "recording" and save_record:
                 self._finish_record()
@@ -511,7 +721,11 @@ class Engine:
             return {"mode": self.mode, "error": self.error, "recordedId": self.record_id,
                     "countdown": max(0, round(self.rec_begin-time.monotonic(), 1)) if self.mode == "countdown" else 0,
                     "recordCount": len(self.rec), "progress": self.play_progress,
-                    "source": self.source_name, "armedTrigger": self.arm_cfg[1] if self.arm_cfg else "",
+                    "source": self.source_name,
+                    "armedTrigger": self.arm_cfg[1] if self.arm_cfg else "",
+                    "backArmed": self.back_session is not None,
+                    "backPlaying": self.back_playing,
+                    "backBindings": copy.deepcopy(self.bindings),
                     "catalogRevision": self.catalog_revision,
                     "macros": None if revision == self.catalog_revision else copy.deepcopy(self.macros)}
 
@@ -520,6 +734,8 @@ class Engine:
         self.stop(save_record=False)
         if self.monitor:
             self.monitor.join(1)
+        if self.back_thread:
+            self.back_thread.join(1)
         if self.worker:
             self.worker.join(2)
         with self.lock:
@@ -551,6 +767,12 @@ class Plugin:
 
     async def arm_macro(self, device, macro_id, trigger, repeats, gap):
         return self._run(self.engine.arm, device, macro_id, trigger, repeats, gap)
+
+    async def save_back_bindings(self, bindings):
+        return self._run(self.engine.save_bindings, bindings)
+
+    async def arm_back(self, bindings):
+        return await asyncio.to_thread(self._run, self.engine.arm_back, bindings)
 
     async def play_macro(self, device, macro_id, repeats, gap):
         return self._run(self.engine.play, device, macro_id, repeats, gap)

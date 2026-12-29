@@ -1,23 +1,24 @@
-# DeckMacro 0.1.0 · Steam Deck 宏录制与逐步编辑器
+# DeckMacro 0.2.0 · Steam Deck 宏录制与逐步编辑器
 
 这是一个独立 Decky Loader 插件，不依赖罗技软件或 Steam Input 的宏编辑界面。中文界面，专为 Steam Deck 游戏模式的快捷访问菜单设计。
 
-**实验版提醒：** 前端已用 Decky 官方构建工具编译并通过 TypeScript 检查；录制、编辑数据、回放、循环、停止与 Linux ABI 已进行自动化模拟测试。开发环境没有 Steam Deck、SteamOS、/dev/input 或 /dev/uinput 真机设备，尚未进行硬件联调。请先在没有反作弊的单机游戏或控制器测试页面试用，不要用于违反游戏规则的场景。
+**实验版提醒：** 前端已用 Decky 官方构建工具编译并通过 TypeScript 检查；16 项自动化测试覆盖录制、编辑数据、回放、循环、原生背键报文解析、四键独立绑定、急停、切换和 Linux ABI。开发环境没有 Steam Deck、SteamOS、/dev/input、/dev/hidraw 或 /dev/uinput 真机设备，尚未进行硬件联调。请先在没有反作弊的单机游戏或控制器测试页面试用，不要用于违反游戏规则的场景。
 
 ## 下载与安装（不需要自行编译）
 
-- [最新版插件 ZIP（固定直链）](https://raw.githubusercontent.com/Lukeca12/DeckMacro/main/releases/DeckMacro.zip)
+- [最新版插件 ZIP（固定直链）](https://github.com/Lukeca12/DeckMacro/releases/latest/download/DeckMacro.zip)
+- [备用固定直链](https://raw.githubusercontent.com/Lukeca12/DeckMacro/main/releases/DeckMacro.zip)
 - [GitHub Releases 版本记录](https://github.com/Lukeca12/DeckMacro/releases)
 
 在 Decky → Settings → Developer → Install from URL 中可以粘贴固定直链安装。若 URL 安装失败，请先下载 ZIP 再选择 Install Plugin from ZIP File。更新前建议备份宏数据。
 
-1. 将 `DeckMacro-v0.1.0.zip` 复制到 Steam Deck 的 Downloads 文件夹。不要解压，也不要选择 source 源码包。
+1. 将 `DeckMacro.zip` 复制到 Steam Deck 的 Downloads 文件夹。不要解压，也不要选择 source 源码包。
 2. 切换到 Gaming Mode（游戏模式），按 … 打开快捷菜单，选择 Decky 的插头图标。
 3. 进入 Decky 的齿轮设置，在 General 开启 Developer Mode（如果已经开启可跳过）。
 4. 进入 Developer，选 Install Plugin from ZIP File，浏览至 Downloads，选择本 ZIP 后确认。
 5. 返回 Decky 插件列表，打开 DeckMacro。若未出现，可重启 Steam Deck 后再试。
 
-该插件后端使用 Decky 的 _root 标志，是因为 Linux 输入设备和虚拟手柄的访问可能需要 root 权限。程序不使用网络、不安装额外包、不修改 SteamOS 的只读系统分区，不独占抓取手柄输入，也不记录键盘和鼠标。宏保存在 Decky 插件设置目录的 macros.json。
+该插件后端使用 Decky 的 _root 标志，是因为 Linux 输入设备和虚拟手柄的访问可能需要 root 权限。程序不使用网络、不安装额外包、不修改 SteamOS 的只读系统分区，不独占抓取手柄输入，也不记录键盘和鼠标。背键模式在启用时只读打开 Valve 原生 Deck HID 控制器并解析六个按钮位（四个背键及两个摇杆按键）；不会向原生手柄发送 HID 报告。宏和背键配置分别保存在 Decky 插件设置目录的 macros.json 与 back_bindings.json。
 
 ## 第一次使用
 
@@ -28,6 +29,20 @@
 5. 打开插件，录制的宏会出现在“我的宏”列表，点击“编辑当前宏”。
 6. 编辑、保存后设置触发组合键（默认 L1 + R1）、循环次数（0 为无限）、循环间隔，然后启用游戏内快捷键；或直接选择 3 秒后回放。
 7. 再次按触发组合键可以取消当前回放；同时按 L3 + R3 停止并解除快捷键。也可以打开插件点停止。后端会松开虚拟手柄上仍按住的所有按钮。
+
+## v0.2.0：四个背键分别绑定
+
+1. 正常录制或创建四组不同的宏（也可只配置一部分）。
+2. 在 DeckMacro 顶部的「四个背键绑定」分别为 L4、L5、R4、R5 选择宏。
+3. 选择要编辑的背键，分别设置该键的循环次数和循环间隔；0 次表示无限循环。
+4. 点「保存并启用背键」，返回游戏；短按对应背键开始播放。
+5. 同一背键再次按下时取消当前宏；按另一个已绑定背键会释放上一宏的按键后切换到新宏。L3 + R3 停止全部并解除。首次同时按下多个背键时优先顺序为 L4、L5、R4、R5。
+6. 重启或重新启动插件后，四键绑定仍保留，但为安全起见需要手动启用。若背键已有 Steam Input 游戏动作，建议取消该映射，避免同时执行游戏原动作；插件不会屏蔽实体输入。
+7. 若提示未收到原生手柄报告，请在游戏模式下重试；当前版本的原生识别尚未经真机验证。
+
+原生报告布局参考 Linux hid-steam 驱动说明和 SDL Steam Deck HIDAPI 的按键定义（只读解析，不发送配置指令）：
+- https://github.com/torvalds/linux/blob/master/drivers/hid/hid-steam.c
+- https://github.com/libsdl-org/SDL/blob/main/src/joystick/hidapi/SDL_hidapi_steamdeck.c
 
 ## 宏编辑规则
 
@@ -50,7 +65,7 @@
 ## 当前支持与局限
 
 - 标准数字按钮：A/B/X/Y，L1/R1，L3/R3，View/Menu，方向键。
-- L2/R2 支持数字化阈值（适用的输入源），不保存模拟按压力；摇杆方向连续轨迹、触控板、陀螺仪、L4/L5/R4/R5 独立事件暂未支持。背键可尝试在 Steam Input 中映射到标准按钮。
+- L2/R2 支持数字化阈值（适用的输入源），不保存模拟按压力；摇杆方向连续轨迹、触控板和陀螺仪暂未支持。L4/L5/R4/R5 是独立的宏触发器，不作为虚拟手柄回放步骤。
 - 输入源必须暴露标准 Linux gamepad evdev 事件。Steam Deck 内置控制器由 Steam Input 转换的设备可能在游戏外不存在。个别游戏或 SteamOS 版本可能使用不同映射。
 - 回放使用独立的 Xbox 风格虚拟手柄，名字为 `DeckMacro Virtual Gamepad`。创建虚拟手柄的目的是不破坏原手柄的正常输入。部分游戏可能不接收第二个控制器；可尝试在 Steam 的控制器设置中调整控制器顺序，或者启动游戏之前先启用快捷键。重新排序后原手柄的游戏内角色可能变化，取决于游戏。
 - 快捷键不会屏蔽传入游戏的实体按键；请选择不与游戏冲突的组合键。
@@ -71,7 +86,8 @@
 npm ci
 npm run typecheck
 npm run build
-python3 -m unittest -v test_engine.py
+python3 -m unittest -v test_engine.py test_back_buttons.py
+python3 scripts/package.py
 ```
 
 Decky API/界面参照官方开源模板规范：https://github.com/SteamDeckHomebrew/decky-plugin-template 。使用标准 Linux evdev 和 uinput，无第三方运行时 Python 包依赖。

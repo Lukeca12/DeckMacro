@@ -4,10 +4,16 @@ import { callable, definePlugin, toaster } from "@decky/api";
 
 type Step = { button: string; action: "down" | "up" | "wait"; delay: number };
 type Macro = { id?: string; name: string; steps: Step[] };
+type BackKey = "L4" | "L5" | "R4" | "R5";
+type BackBinding = { macroId: string; repeats: number; gap: number };
+type BackBindings = Partial<Record<BackKey,BackBinding>>;
+const BACK_KEYS: BackKey[] = ["L4","L5","R4","R5"];
+const blankBinding = ():BackBinding => ({macroId:"",repeats:1,gap:250});
 type State = {
   mode: "idle" | "countdown" | "recording" | "armed" | "playing";
   error: string; recordedId: string | null; countdown: number; recordCount: number;
   progress: number; source: string; armedTrigger: string;
+  backArmed: boolean; backPlaying: string; backBindings: BackBindings;
   catalogRevision: string; macros: (Macro & { id: string })[];
 };
 type Device = { id: string; name: string };
@@ -20,6 +26,8 @@ const saveCall = callable<[Macro], Result<Macro & {id: string}>>("save_macro");
 const deleteCall = callable<[string], Result>("delete_macro");
 const recordCall = callable<[string, number], Result>("start_record");
 const armCall = callable<[string, string, string, number, number], Result>("arm_macro");
+const saveBackCall = callable<[BackBindings],Result<BackBindings>>("save_back_bindings");
+const armBackCall = callable<[BackBindings],Result>("arm_back");
 const playCall = callable<[string, string, number, number], Result>("play_macro");
 const stopCall = callable<[], Result>("stop");
 
@@ -148,6 +156,9 @@ function Content(){
   const [selected,setSelected]=useState("");
   const [editor,setEditor]=useState<Macro|null>(null);
   const [trigger,setTrigger]=useState("L1+R1");
+  const [bindings,setBindings]=useState<BackBindings>({});
+  const [bindingKey,setBindingKey]=useState<BackKey>("L4");
+  const bindingsLoaded=useRef(false);
   const [repeats,setRepeats]=useState(1);
   const [gap,setGap]=useState(250);
   const [recordDelay,setRecordDelay]=useState(3);
@@ -168,6 +179,13 @@ function Content(){
       if(remote.macros)catalog.current={revision:remote.catalogRevision,macros:remote.macros};
       const s:State={...remote,macros:catalog.current.macros};
       setStatus(s);
+      if(!bindingsLoaded.current){
+        setBindings(s.backBindings??{});
+        bindingsLoaded.current=true;
+      }else{
+        // Macros may be deleted; never leave an invalid dropdown selection.
+        setBindings(old=>Object.fromEntries(Object.entries(old).filter(([,b])=>s.macros.some(m=>m.id===b?.macroId))) as BackBindings);
+      }
       if(s.recordedId&&s.recordedId!==lastRec.current&&s.macros.some(m=>m.id===s.recordedId)) {
         setSelected(s.recordedId);
         if(seenState.current)toast("录制宏已保存，可进入编辑器修改每一步");
@@ -201,21 +219,53 @@ function Content(){
   const active=status?.mode??"idle";
   const idle=active==="idle";
   const macro=status?.macros.find(m=>m.id===selected);
+  const binding=bindings[bindingKey]??blankBinding();
+  const boundCount=BACK_KEYS.filter(k=>bindings[k]?.macroId).length;
+  const cleanBindings=Object.fromEntries(BACK_KEYS.filter(k=>bindings[k]?.macroId).map(k=>[k,bindings[k]])) as BackBindings;
+  const changeBinding=(key:BackKey,patch:Partial<BackBinding>)=>setBindings(old=>{
+    const next={...(old[key]??blankBinding()),...patch};
+    const out={...old};
+    if(!next.macroId)delete out[key];else out[key]=next;
+    return out;
+  });
   const label={idle:"待机",countdown:"准备录制",recording:"录制中",armed:"快捷键已启用",playing:"回放中"}[active];
   if(editor)return <Editor macro={editor} onBack={()=>setEditor(null)} onSaved={id=>{setEditor(null);setSelected(id);void refresh();}}/>;
   return <>
     <PanelSection>
       <Row><div style={{...block,borderLeft:`3px solid ${idle?"#6d879d":active==="recording"?"#fa7378":"#6fe2bc"}`}}>
-        <div style={pill}>DeckMacro · v0.1.0</div>
+        <div style={pill}>DeckMacro · v0.2.0</div>
         <div style={{fontSize:19,fontWeight:700,marginTop:5}}>{label}</div>
         {active==="countdown"&&<div>约 {status?.countdown} 秒后开始</div>}
         {active==="recording"&&<div>{status?.recordCount} 个动作 · L3 + R3 停止保存</div>}
-        {active==="armed"&&<div>{status?.armedTrigger} 触发 · L3 + R3 解除</div>}
-        {active==="playing"&&<div>当前步骤 {status?.progress} · L3 + R3 停止</div>}
+        {active==="armed"&&<div>{status?.backArmed?"背键绑定已启用":status?.armedTrigger+" 触发"} · L3 + R3 解除</div>}
+        {active==="playing"&&<div>{status?.backPlaying?status.backPlaying+" · ":""}当前步骤 {status?.progress} · L3 + R3 停止</div>}
         <div style={subtle}>{status?.source||"未选择输入设备"}</div>
       </div></Row>
       {(error||status?.error)&&<Row><div style={{fontSize:12,color:"#ffb6b6"}}>{error||status?.error}</div></Row>}
       {!idle&&<Action disabled={busy} onClick={()=>void run(()=>stopCall())}>{active==="recording"?"停止录制并保存":"停止 / 解除快捷键"}</Action>}
+    </PanelSection>
+    <PanelSection title="四个背键绑定">
+      <Row><div style={block}>
+        <div style={{fontWeight:700,fontSize:15}}>{boundCount} / 4 已分配</div>
+        <div style={subtle}>选择各背键对应的宏，保存后启用。直接监听 Steam Deck 原生按钮，无需 Steam Input 重映射。</div>
+      </div></Row>
+      {BACK_KEYS.map(k=><Row key={k}>
+        <DropdownItem label={k} description={bindings[k]?.macroId?`循环 ${bindings[k]?.repeats===0?"无限":bindings[k]?.repeats} 次 · 间隔 ${bindings[k]?.gap} ms`:"未绑定"}
+          disabled={!idle||busy||!status}
+          selectedOption={bindings[k]?.macroId??""}
+          rgOptions={[option("","不绑定"),...(status?.macros??[]).filter(m=>m.steps.length>0).map(m=>option(m.id,m.name))]}
+          onChange={v=>changeBinding(k,{macroId:v.data})}/>
+      </Row>)}
+      {boundCount>0&&<>
+        <Row><DropdownItem label="编辑哪个背键的回放参数" disabled={!idle||busy}
+          selectedOption={bindingKey} rgOptions={BACK_KEYS.map(k=>option(k))} onChange={v=>setBindingKey(v.data)}/></Row>
+        <NumberEntry label={bindingKey+" 循环（0 = 无限）"} value={binding.repeats} set={n=>changeBinding(bindingKey,{repeats:n})} max={100} disabled={!idle||!binding.macroId}/>
+        <NumberEntry label={bindingKey+" 循环间隔（毫秒）"} value={binding.gap} set={n=>changeBinding(bindingKey,{gap:n})} max={60000} disabled={!idle||!binding.macroId}/>
+      </>}
+      <Action disabled={!idle||busy||!status} onClick={()=>void run(()=>saveBackCall(cleanBindings))}>保存四个背键配置</Action>
+      <Action disabled={!idle||busy||boundCount===0} onClick={()=>void run(()=>armBackCall(cleanBindings),true)}>保存并启用背键</Action>
+      <Row><div style={subtle}>再次按同一背键可停止当前宏；按另一个已绑定的背键会安全切换。L3 + R3 停止全部并解除。配置会保存，但重启后需重新启用。</div></Row>
+      <Row><div style={subtle}>如游戏本身给背键分配了动作，建议先在 Steam Input 中取消这些背键的游戏映射，避免同时执行原动作。</div></Row>
     </PanelSection>
     <PanelSection title="我的宏">
       <Row><DropdownItem label="当前宏" disabled={!idle||!status?.macros.length}
@@ -243,7 +293,7 @@ function Content(){
       <Action disabled={!idle||busy} onClick={()=>void run(()=>recordCall(device,recordDelay),true)}>开始录制新宏</Action>
       <Row><div style={subtle}>倒计时后返回游戏操作；同时按 L3 + R3 停止并保存。只录制标准手柄按钮、方向键和数字扳机。</div></Row>
     </PanelSection>
-    <PanelSection title="回放设置">
+    <PanelSection title="普通组合键 / 直接回放">
       <Row><DropdownItem label="游戏内触发键" disabled={!idle} selectedOption={trigger} rgOptions={TRIG.map(t=>option(t))} onChange={x=>setTrigger(x.data)}/></Row>
       <NumberEntry label="循环次数（0 = 无限）" value={repeats} set={setRepeats} max={100} disabled={!idle}/>
       <NumberEntry label="循环间隔（毫秒）" value={gap} set={setGap} max={60000} disabled={!idle}/>
