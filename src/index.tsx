@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ButtonItem, DropdownItem, PanelSection, PanelSectionRow, TextField, Navigation, Focusable, GamepadEvent } from "@decky/ui";
 import { callable, definePlugin, toaster } from "@decky/api";
+import { VERSION, LATEST_URL, UpdateInfo, canInstallUpdate, requestUpdate } from "./updater";
 
 type Step = { button: string; action: "down" | "up" | "wait" | "tap"; delay: number; hold?: number };
 type Macro = { id?: string; name: string; steps: Step[] };
@@ -22,6 +23,7 @@ type Diagnostics = { native:string; paths:string[]; evdev:string[]; root:boolean
 type Result<T = unknown> = { ok: boolean; data?: T; error?: string };
 
 type RemoteState = Omit<State, "macros"> & { macros: State["macros"] | null };
+const checkUpdateCall = callable<[],Result<UpdateInfo>>("check_update");
 const stateCall = callable<[string], RemoteState>("state");
 const devicesCall = callable<[], Device[]>("devices");
 const diagnosticsCall = callable<[], Result<Diagnostics>>("input_diagnostics");
@@ -56,6 +58,19 @@ function Row({children}:{children:React.ReactNode}) {return <PanelSectionRow>{ch
 function Action({children,onClick,disabled=false}:{children:React.ReactNode;onClick:()=>void;disabled?:boolean}) {
   return <Row><ButtonItem layout="below" onClick={onClick} disabled={disabled}>{children}</ButtonItem></Row>;
 }
+function MenuLink({title,subtitle,onClick,disabled=false}:{title:string;subtitle?:string;onClick:()=>void;disabled?:boolean}) {
+  return <Row><ButtonItem layout="below" onClick={onClick} disabled={disabled}>
+    <div style={{display:"flex",alignItems:"center",gap:10,width:"100%",textAlign:"left",padding:"2px 0"}}>
+      <div style={{flex:1,minWidth:0}}>
+        <div style={{fontSize:15,fontWeight:600,overflowWrap:"anywhere"}}>{title}</div>
+        {subtitle&&<div style={{...subtle,marginTop:3}}>{subtitle}</div>}
+      </div><span aria-hidden="true" style={{fontSize:22,opacity:0.7}}>›</span>
+    </div>
+  </ButtonItem></Row>;
+}
+function Back({onClick,label="返回首页"}:{onClick:()=>void;label?:string}) {
+  return <PanelSection><Action onClick={onClick}>‹ {label}</Action></PanelSection>;
+}
 function NumberEntry({label,value,set,max,min=0,disabled=false}:{label:string;value:number;set:(n:number)=>void;max:number;min?:number;disabled?:boolean}) {
   const [raw,setRaw] = useState(String(value));
   useEffect(()=>setRaw(String(value)),[value]);
@@ -69,6 +84,7 @@ function NumberEntry({label,value,set,max,min=0,disabled=false}:{label:string;va
 function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:string)=>void}) {
   const [draft,setDraft]=useState<Macro>(()=>({...macro,steps:macro.steps.map(s=>({...s}))}));
   const [selected,setSelected]=useState(0);
+  const [stepOpen,setStepOpen]=useState(false);
   const [busy,setBusy]=useState(false);
   const [discard,setDiscard]=useState(false);
   const [error,setError]=useState("");
@@ -81,7 +97,7 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
   const setSteps=(steps:Step[])=>setDraft(d=>({...d,steps}));
   function insert(where:"before"|"after",s:Step) {
     const at=draft.steps.length===0?0:selected+(where==="after"?1:0);
-    const next=[...draft.steps]; next.splice(at,0,s);setSteps(next);setSelected(at);
+    const next=[...draft.steps]; next.splice(at,0,s);setSteps(next);setSelected(at);setStepOpen(true);
   }
   function swap(to:number){
     if(to<0||to>=draft.steps.length)return;
@@ -90,7 +106,7 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
   }
   function remove(){
     const next=draft.steps.filter((_,i)=>i!==selected);
-    setSteps(next);setSelected(Math.max(0,Math.min(selected,next.length-1)));
+    setSteps(next);setSelected(Math.max(0,Math.min(selected,next.length-1)));setStepOpen(false);
   }
   async function save(){
     setBusy(true);setError("");
@@ -102,6 +118,25 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
   }
   const held=new Set<string>();
   for(const s of draft.steps){if(s.action==="down")held.add(s.button);else if(s.action==="up")held.delete(s.button);}
+  if(stepOpen&&current)return <>
+    <Back onClick={()=>setStepOpen(false)} label="返回时间线"/>
+    <PanelSection title={`步骤 ${selected+1} / ${draft.steps.length}`}>
+      <Row><DropdownItem label="动作" selectedOption={current.action} rgOptions={[option("tap","触发（按下再松开）"),option("down","按下"),option("up","松开"),option("wait","仅等待")]} onChange={x=>update({action:x.data,...(x.data==="tap"?{hold:current.hold??80}:{})})}/></Row>
+      {current.action!=="wait"&&<Row><DropdownItem label="按键" selectedOption={current.button} rgOptions={BTN.map(b=>option(b,btnLabel(b)))} onChange={x=>update({button:x.data})}/></Row>}
+      <NumberEntry label="动作前延时（毫秒）" value={current.delay} set={n=>update({delay:n})} max={600000}/>
+      {current.action==="tap"&&<NumberEntry key={selected} label="按住时间（毫秒）" value={current.hold??80} set={n=>update({hold:n})} min={1} max={600000}/>}
+      <Action onClick={()=>setStepOpen(false)}>完成步骤</Action>
+    </PanelSection>
+    <PanelSection title="步骤操作">
+      <Action onClick={()=>update({delay:Math.max(0,current.delay-10)})}>延时 −10 ms</Action>
+      <Action onClick={()=>update({delay:Math.min(600000,current.delay+10)})}>延时 +10 ms</Action>
+      <Action onClick={()=>swap(selected-1)} disabled={selected===0}>向前移动一步</Action>
+      <Action onClick={()=>swap(selected+1)} disabled={selected===draft.steps.length-1}>向后移动一步</Action>
+      <Action onClick={()=>insert("before",blank())} disabled={draft.steps.length>=6000}>在前面插入动作</Action>
+      <Action onClick={()=>insert("after",{...current})} disabled={draft.steps.length>=6000}>复制步骤</Action>
+      <Action onClick={remove}>删除步骤</Action>
+    </PanelSection>
+  </>;
   return <>
     <PanelSection title="宏编辑器">
       <Row><div style={block}><div style={{fontSize:20,fontWeight:700}}>{draft.steps.length} 步 · {(duration(draft.steps)/1000).toFixed(3)} s</div>
@@ -117,7 +152,7 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
       {!current&&<Row><div style={subtle}>空宏。可以插入一个按键或等待动作。</div></Row>}
       {draft.steps.slice(page*pageSize,(page+1)*pageSize).map((s,i)=>{
         const idx=page*pageSize+i;
-        return <Row key={idx}><ButtonItem layout="below" onClick={()=>setSelected(idx)}>
+        return <Row key={idx}><ButtonItem layout="below" onClick={()=>{setSelected(idx);setStepOpen(true);}}>
           <div style={{display:"flex",alignItems:"center",gap:8,textAlign:"left",width:"100%",color:idx===selected?"#a0d9ff":"white"}}>
             <div style={{width:28,fontSize:12}}>{idx===selected?"▶ ":""}{idx+1}</div>
             <div style={{flex:1,fontWeight:600}}>{stepsLabel(s)}</div><div style={{fontVariantNumeric:"tabular-nums",fontSize:12}}>{s.delay} ms</div>
@@ -126,31 +161,22 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
       })}
       {pages>1&&<><Action onClick={()=>setSelected(Math.max(0,(page-1)*pageSize))} disabled={page===0}>上一页</Action>
       <Action onClick={()=>setSelected(Math.min(draft.steps.length-1,(page+1)*pageSize))} disabled={page+1>=pages}>下一页</Action>
-      <Row><DropdownItem label="跳到步骤" selectedOption={selected} rgOptions={draft.steps.map((s,i)=>option(i,`${i+1}. ${stepsLabel(s)} · ${s.delay} ms`))} onChange={x=>setSelected(x.data)}/></Row></>}
+      <Row><DropdownItem label="跳到步骤" selectedOption={selected} rgOptions={draft.steps.map((s,i)=>option(i,`${i+1}. ${stepsLabel(s)} · ${s.delay} ms`))} onChange={x=>{setSelected(x.data);setStepOpen(true);}}/></Row></>}
     </PanelSection>
-    {current&&<PanelSection title={`编辑步骤 ${selected+1}`}>
-      <Row><DropdownItem label="动作" selectedOption={current.action} rgOptions={[option("tap","触发（按下再松开）"),option("down","按下"),option("up","松开"),option("wait","仅等待")]} onChange={x=>update({action:x.data,...(x.data==="tap"?{hold:current.hold??80}:{})})}/></Row>
-      {current.action!=="wait"&&<Row><DropdownItem label="按键" selectedOption={current.button} rgOptions={BTN.map(b=>option(b,btnLabel(b)))} onChange={x=>update({button:x.data})}/></Row>}
-      <NumberEntry label="动作前延时（毫秒）" value={current.delay} set={n=>update({delay:n})} max={600000}/>
-      {current.action==="tap"&&<NumberEntry key={selected} label="触发按住时间（毫秒）" value={current.hold??80} set={n=>update({hold:n})} min={1} max={600000}/>}
-      <Action onClick={()=>update({delay:Math.max(0,current.delay-10)})}>延时 −10 ms</Action>
-      <Action onClick={()=>update({delay:Math.min(600000,current.delay+10)})}>延时 +10 ms</Action>
-      <Action onClick={()=>swap(selected-1)} disabled={selected===0}>向前移动一步</Action>
-      <Action onClick={()=>swap(selected+1)} disabled={selected===draft.steps.length-1}>向后移动一步</Action>
-      <Action onClick={()=>insert("after",{...current})} disabled={draft.steps.length>=6000}>复制当前步骤</Action>
-      <Action onClick={remove}>删除当前步骤</Action>
-    </PanelSection>}
-    <PanelSection title="插入动作">
-      <Action onClick={()=>insert("before",blank())} disabled={draft.steps.length>=6000}>在当前步骤前插入</Action>
-      <Action onClick={()=>insert("after",blank())} disabled={draft.steps.length>=6000}>在当前步骤后插入</Action>
-      <Action onClick={()=>insert("after",{button:current?.button??"A",action:"tap",delay:100,hold:80})} disabled={draft.steps.length>=6000}>添加触发（按下再松开）</Action>
-      <Action onClick={()=>insert("after",{button:"A",action:"wait",delay:1000})} disabled={draft.steps.length>=6000}>插入等待 1000 ms</Action>
+    <PanelSection title="添加动作">
+      <Action onClick={()=>{const next=[...draft.steps,blank()];setSteps(next);setSelected(next.length-1);setStepOpen(true);}} disabled={draft.steps.length>=6000}>＋ 添加按键</Action>
+      <Action onClick={()=>{const next=[...draft.steps,{button:"A",action:"wait" as const,delay:1000}];setSteps(next);setSelected(next.length-1);setStepOpen(true);}} disabled={draft.steps.length>=6000}>＋ 添加等待</Action>
     </PanelSection>
   </>;
 }
 
 const UI_BUTTONS:Record<number,string> = {1:"A",2:"B",3:"X",4:"Y",5:"L1",6:"R1",7:"L2",8:"R2",9:"Up",10:"Down",11:"Left",12:"Right",13:"View",14:"Menu",15:"L3",16:"R3"};
+type Screen = "home" | "record" | "macros" | "macro" | "play" | "back" | "binding" | "settings" | "diagnostics" | "update";
 function Content(){
+  const [screen,setScreen]=useState<Screen>("home");
+  const [settingsParent,setSettingsParent]=useState<Screen>("home");
+  const [macroPage,setMacroPage]=useState(0);
+  const [updateInfo,setUpdateInfo]=useState<UpdateInfo|null>(null);
   const [status,setStatus]=useState<State|null>(null);
   const [devices,setDevices]=useState<Device[]>([]);
   const [diagnostics,setDiagnostics]=useState<Diagnostics|null>(null);
@@ -174,6 +200,8 @@ function Content(){
   const [error,setError]=useState("");
   const [busy,setBusy]=useState(false);
   const [confirmDelete,setConfirmDelete]=useState(false);
+  function go(next:Screen){setScreen(next);setError("");setConfirmDelete(false);}
+
   const lastRec=useRef<string|null>(null);
   const seenState=useRef(false);
   const catalog=useRef<{revision:string; macros:State["macros"]}>({revision:"",macros:[]});
@@ -253,6 +281,28 @@ function Content(){
     if(!next.macroId)delete out[key];else out[key]=next;
     return out;
   });
+  const savedBoundCount=BACK_KEYS.filter(k=>status?.backBindings?.[k]?.macroId).length;
+  const bindingsDirty=BACK_KEYS.some(k=>JSON.stringify(bindings[k]??null)!==JSON.stringify(status?.backBindings?.[k]??null));
+  async function checkUpdate(){
+    setBusy(true);setError("");setUpdateInfo(null);
+    try{
+      const result=await checkUpdateCall();
+      if(!result.ok||!result.data)throw new Error(result.error||"检查更新失败");
+      setUpdateInfo(result.data);
+    }catch(e){setError(String(e));}
+    finally{setBusy(false);}
+  }
+  async function installUpdate(){
+    if(!updateInfo||!idle)return;
+    setBusy(true);setError("");
+    try{
+      const fresh=await stateCall(catalog.current.revision);
+      if(fresh.mode!=="idle")throw new Error("请先停止录制或回放");
+      await requestUpdate(updateInfo);
+      toast("请在 Decky 安装确认窗口中选择更新");
+    }catch(e){setError(String(e));}
+    finally{setBusy(false);}
+  }
   const label={idle:"待机",countdown:"准备录制",recording:"录制中",armed:"快捷键已启用",playing:"回放中"}[active];
   async function startRecording(){
     setBusy(true);setError("");setCancelled(false);localHeld.current.clear();
@@ -317,94 +367,156 @@ function Content(){
           </div>
         </Focusable></Row>:<>
           {recSteps.slice().reverse().map((s,i)=><Row key={count-i}><div style={{...block,display:"flex",justifyContent:"space-between",width:"100%"}}><span>{count-i}. {stepsLabel(s)}</span><span>{s.delay} ms</span></div></Row>)}
-          {saved&&<Action onClick={()=>{setRecordView(false);setEditor(saved);}}>查看 / 编辑录制结果</Action>}
-          <Action onClick={()=>{setRecordView(false);setError("");}}>返回宏列表</Action>
+          {saved&&<Action onClick={()=>{setRecordView(false);setSelected(saved.id);go("macro");setEditor(saved);}}>查看 / 编辑录制结果</Action>}
+          <Action onClick={()=>{setRecordView(false);go("macros");}}>返回宏列表</Action>
         </>}
       </PanelSection>
     </>;
   }
-  if(editor)return <Editor macro={editor} onBack={()=>setEditor(null)} onSaved={id=>{setEditor(null);setSelected(id);void refresh();}}/>;
-  return <>
+  if(editor)return <Editor macro={editor} onBack={()=>setEditor(null)} onSaved={id=>{setEditor(null);setSelected(id);go("macro");void refresh();}}/>;
+  const inputOptions=[option("","自动选择（优先原生 HID）"),option("native-legion","Legion Go S 原生 HID"),option("native-deck","Steam Deck 原生 HID"),option("steam-menu","Steam 菜单按键（备用录制）"),...devices.filter(d=>!d.id.startsWith("native-")).map(d=>option(d.id,`${d.name} (${d.id.split("/").pop()})`))];
+  const inputName=inputOptions.find(o=>o.data===device)?.label??"自动选择";
+  const allMacros=status?.macros??[];
+  const catalogPages=Math.max(1,Math.ceil(allMacros.length/8));
+  const page=Math.min(macroPage,catalogPages-1);
+  const message=error||status?.error;
+  const banner=<PanelSection>
+    <Row><div style={{...block,display:"flex",alignItems:"center",justifyContent:"space-between",gap:10}}>
+      <div><div style={{fontSize:16,fontWeight:700}}>{label}</div>
+        <div style={subtle}>{isLegion?"Legion Go S":"手柄宏控制器"}{!idle&&status?.source?` · ${status.source}`:""}</div>
+        {active==="playing"&&<div style={subtle}>当前步骤 {status?.progress}</div>}
+        {active==="armed"&&<div style={subtle}>{status?.backArmed?"背键已启用":status?.armedTrigger}</div>}
+      </div>
+      <span style={{fontSize:11,color:idle?"#b6c4d1":"#6fe2bc"}}>{idle?"就绪":"运行中"}</span>
+    </div></Row>
+    {!idle&&<Action disabled={busy} onClick={()=>void run(()=>stopCall())}>停止 / 解除快捷键</Action>}
+    {message&&<Row><div style={{fontSize:12,color:"#ffb6b6",overflowWrap:"anywhere"}}>{message}</div></Row>}
+  </PanelSection>;
+  const header=(back:Screen,label:string)=><Back onClick={()=>go(back)} label={label}/>;
+  if(screen==="home")return <>
+    {banner}
     <PanelSection>
-      <Row><div style={{...block,borderLeft:`3px solid ${idle?"#6d879d":"#6fe2bc"}`}}>
-        <div style={pill}>DeckMacro · v0.2.3</div>
-        <div style={{fontSize:19,fontWeight:700,marginTop:5}}>{label}</div>
-        {active==="armed"&&<div>{status?.backArmed?"背键绑定已启用":status?.armedTrigger+" 触发"} · L3 + R3 解除</div>}
-        {active==="playing"&&<div>{status?.backPlaying?status.backPlaying+" · ":""}当前步骤 {status?.progress} · L3 + R3 停止</div>}
-        <div style={subtle}>{status?.source||"未选择输入设备"}</div>
-      </div></Row>
-      {(error||status?.error)&&<Row><div style={{fontSize:12,color:"#ffb6b6"}}>{error||status?.error}</div></Row>}
-      {!idle&&<Action disabled={busy} onClick={()=>void run(()=>stopCall())}>停止 / 解除快捷键</Action>}
-    </PanelSection>
-    <PanelSection title={isLegion?"Legion Go S · 两个背键绑定":"Steam Deck · 四个背键绑定"}>
-      <Row><div style={block}>
-        <div style={{fontWeight:700,fontSize:15}}>{boundCount} / {BACK_KEYS.length} 已分配</div>
-        <div style={subtle}>选择各背键对应的宏，保存后启用。直接监听设备原生按钮，无需 Steam Input 重映射。</div>
-      </div></Row>
-      {BACK_KEYS.map(k=><Row key={k}>
-        <DropdownItem label={k} description={bindings[k]?.macroId?`循环 ${bindings[k]?.repeats===0?"无限":bindings[k]?.repeats} 次 · 间隔 ${bindings[k]?.gap} ms`:"未绑定"}
-          disabled={!idle||busy||!status}
-          selectedOption={bindings[k]?.macroId??""}
-          rgOptions={[option("","不绑定"),...(status?.macros??[]).filter(m=>m.steps.length>0).map(m=>option(m.id,m.name))]}
-          onChange={v=>changeBinding(k,{macroId:v.data})}/>
-      </Row>)}
-      {boundCount>0&&<>
-        <Row><DropdownItem label="编辑哪个背键的回放参数" disabled={!idle||busy}
-          selectedOption={chosenBindingKey} rgOptions={BACK_KEYS.map(k=>option(k))} onChange={v=>setBindingKey(v.data)}/></Row>
-        <NumberEntry label={chosenBindingKey+" 循环（0 = 无限）"} value={binding.repeats} set={n=>changeBinding(chosenBindingKey,{repeats:n})} max={100} disabled={!idle||!binding.macroId}/>
-        <NumberEntry label={chosenBindingKey+" 循环间隔（毫秒）"} value={binding.gap} set={n=>changeBinding(chosenBindingKey,{gap:n})} max={60000} disabled={!idle||!binding.macroId}/>
-      </>}
-      <Action disabled={!idle||busy||!status} onClick={()=>void run(()=>saveBackCall(cleanBindings))}>保存背键配置</Action>
-      <Action disabled={!idle||busy||boundCount===0} onClick={()=>void run(()=>armBackCall(cleanBindings),true)}>保存并启用背键</Action>
-      <Row><div style={subtle}>再次按同一背键可停止当前宏；按另一个已绑定的背键会安全切换。L3 + R3 停止全部并解除。配置会保存，但重启后需重新启用。</div></Row>
-      <Row><div style={subtle}>如游戏本身给背键分配了动作，建议先在 Steam Input 中取消这些背键的游戏映射，避免同时执行原动作。</div></Row>
-    </PanelSection>
-    <PanelSection title="我的宏">
-      <Row><DropdownItem label="当前宏" disabled={!idle||!status?.macros.length}
-        selectedOption={selected} rgOptions={(status?.macros??[]).map(m=>option(m.id,`${m.name} · ${m.steps.length}步`))}
-        strDefaultLabel="暂无宏" onChange={x=>{setSelected(x.data);setConfirmDelete(false);}}/></Row>
-      {macro&&<Row><div style={block}>
-        <div style={{fontWeight:600}}>{macro.name}</div>
-        <div style={subtle}>{macro.steps.length} 步 · {(duration(macro.steps)/1000).toFixed(3)} s</div>
-        {macro.steps.slice(0,4).map((s,i)=><div key={i} style={{display:"flex",justifyContent:"space-between",fontSize:12,marginTop:5}}><span>{stepsLabel(s)}</span><span>{s.delay} ms</span></div>)}
-        {macro.steps.length>4&&<div style={subtle}>还有 {macro.steps.length-4} 步…</div>}
-      </div></Row>}
-      <Action disabled={!idle||!macro||busy} onClick={()=>macro&&setEditor(macro)}>编辑当前宏</Action>
-      <Action disabled={!idle||busy} onClick={()=>setEditor({name:"新宏",steps:[]})}>新建空白宏</Action>
-      <Action disabled={!idle||!macro||busy} onClick={()=>macro&&setEditor({name:macro.name+" 副本",steps:macro.steps})}>复制当前宏</Action>
-      <Action disabled={!idle||!macro||busy} onClick={()=>setConfirmDelete(true)}>删除当前宏</Action>
-      {confirmDelete&&macro&&<><Action disabled={busy||!idle} onClick={()=>{setConfirmDelete(false);void run(()=>deleteCall(macro.id));}}>确认删除「{macro.name}」</Action>
-      <Action onClick={()=>setConfirmDelete(false)}>取消删除</Action></>}
-    </PanelSection>
-    <PanelSection title="录制">
-      <Row><DropdownItem label="输入手柄" disabled={!idle||busy} selectedOption={device}
-        rgOptions={[option("","自动选择（优先原生 HID）"),option("native-legion","Legion Go S 原生 HID"),option("native-deck","Steam Deck 原生 HID"),option("steam-menu","Steam 菜单按键（备用录制）"),...devices.filter(d=>!d.id.startsWith("native-")).map(d=>option(d.id,`${d.name} (${d.id.split("/").pop()})`))]}
-        onChange={x=>setDevice(x.data)}/></Row>
-      <Action disabled={!idle||busy} onClick={()=>void scan()}>刷新输入设备</Action>
-      <Action disabled={!idle||busy} onClick={()=>void diagnose()}>输入设备诊断</Action>
-      {diagnostics&&<Row><div style={block}>
-        <div style={{fontWeight:700,marginBottom:3}}>诊断结果</div>
-        <div style={subtle}>{diagnostics.native}</div>
-        <div style={subtle}>HID 节点：{diagnostics.paths.length?diagnostics.paths.join("、"):"未找到"}</div>
-        <div style={subtle}>系统 HID 节点：{diagnostics.hidNodes?.join("、")||"无"}</div>
-        <div style={subtle}>系统 event 节点：{diagnostics.eventNodes?.join("、")||"无"}</div>
-        <div style={subtle}>evdev 手柄：{diagnostics.evdev.length?diagnostics.evdev.join("、"):"未找到"}</div>
-        <div style={subtle}>Root：{diagnostics.root?"是":"否"}（UID {diagnostics.uid}） · /dev/uinput：{diagnostics.uinput?"存在":"不存在"}</div>
-        {!diagnostics.root&&<div style={{color:"#ffd595"}}>后端未获得 root 权限，请重启 Steam Deck 后重试。</div>}
-      </div></Row>}
-      <Row><DropdownItem label="录制倒计时" disabled={!idle} selectedOption={recordDelay} rgOptions={[3,5,10].map(n=>option(n,`${n} 秒`))} onChange={x=>setRecordDelay(x.data)}/></Row>
-      <Action disabled={!idle||busy} onClick={()=>void startRecording()}>开始录制新宏</Action>
-      <Row><div style={subtle}>Legion Go S 请选择原生 HID 或自动选择。录制时留在实时录制界面；若无事件，可改为 Steam 菜单按键备用录制。</div></Row>
-    </PanelSection>
-    <PanelSection title="普通组合键 / 直接回放">
-      <Row><DropdownItem label="游戏内触发键" disabled={!idle} selectedOption={trigger} rgOptions={TRIG.map(t=>option(t))} onChange={x=>setTrigger(x.data)}/></Row>
-      <NumberEntry label="循环次数（0 = 无限）" value={repeats} set={setRepeats} max={100} disabled={!idle}/>
-      <NumberEntry label="循环间隔（毫秒）" value={gap} set={setGap} max={60000} disabled={!idle}/>
-      <Action disabled={!idle||!macro?.steps.length||busy||device==="steam-menu"} onClick={()=>void run(()=>armCall(device,selected,trigger,repeats,gap),true)}>启用游戏内快捷键</Action>
-      <Action disabled={!idle||!macro?.steps.length||busy} onClick={()=>void run(()=>playCall(device==="steam-menu"?"":device,selected,repeats,gap),true)}>3 秒后直接回放</Action>
-      <Row><div style={subtle}>再次按触发组合键可取消本轮回放。L3 + R3 紧急停止并解除。宏通过虚拟手柄输出，个别游戏可能需调整控制器顺序。自动选择模式找不到输入设备时，只允许最多 60 秒的有限直接回放，需从插件停止。</div></Row>
+      <MenuLink title="录制宏" subtitle="记录手柄按键和延时" onClick={()=>go("record")}/>
+      <MenuLink title="我的宏" subtitle={`${allMacros.length} 个宏 · 编辑与运行`} onClick={()=>go("macros")}/>
+      <MenuLink title="背键绑定" subtitle={`${savedBoundCount} / ${BACK_KEYS.length} 已绑定`} onClick={()=>go("back")}/>
+      <MenuLink title="设置" subtitle="输入设备、诊断、软件更新" onClick={()=>{setSettingsParent("home");go("settings");}}/>
     </PanelSection>
   </>;
+  if(screen==="record")return <>
+    {header("home","首页")}{!idle&&banner}
+    <PanelSection title="录制宏">
+      <Row><div style={block}><div style={{fontWeight:600}}>{inputName}</div><div style={subtle}>{recordDelay} 秒倒计时 · 录制期间留在当前界面</div></div></Row>
+      <Action disabled={!idle||busy||!status} onClick={()=>void startRecording()}>开始录制</Action>
+      <MenuLink title="录制设置" subtitle="更换输入源或倒计时" onClick={()=>{setSettingsParent("record");go("settings");}}/>
+      {idle&&message&&<Row><div style={{color:"#ffb6b6",fontSize:12}}>{message}</div></Row>}
+    </PanelSection>
+  </>;
+  if(screen==="macros")return <>
+    {header("home","首页")}{(!idle||message)&&banner}
+    <PanelSection title={`我的宏（${allMacros.length}）`}>
+      <Action disabled={!idle||busy||!status} onClick={()=>{go("macro");setEditor({name:"新宏",steps:[]});}}>＋ 新建宏</Action>
+      {!allMacros.length&&<Row><div style={subtle}>还没有宏。可以新建或录制。</div></Row>}
+      {!allMacros.length&&<Action onClick={()=>go("record")} disabled={!idle}>录制宏</Action>}
+      {allMacros.slice(page*8,(page+1)*8).map(m=><MenuLink key={m.id} title={m.name} subtitle={`${m.steps.length} 步 · ${(duration(m.steps)/1000).toFixed(2)} s`} onClick={()=>{setSelected(m.id);go("macro");}}/>)}
+      {catalogPages>1&&<><Row><div style={subtle}>第 {page+1} / {catalogPages} 页</div></Row>
+        <Action disabled={page===0} onClick={()=>setMacroPage(page-1)}>上一页</Action>
+        <Action disabled={page+1===catalogPages} onClick={()=>setMacroPage(page+1)}>下一页</Action></>}
+    </PanelSection>
+  </>;
+  if(screen==="macro")return <>
+    {header("macros","我的宏")}{(!idle||message)&&banner}
+    <PanelSection title={macro?.name??"宏详情"}>
+      {macro?<><Row><div style={block}>
+        <div style={{fontSize:17,fontWeight:700}}>{macro.steps.length} 步 · {(duration(macro.steps)/1000).toFixed(3)} s</div>
+        {macro.steps.slice(0,3).map((s,i)=><div key={i} style={{display:"flex",justifyContent:"space-between",fontSize:12,marginTop:5}}><span>{stepsLabel(s)}</span><span>{s.delay} ms</span></div>)}
+        {macro.steps.length>3&&<div style={subtle}>还有 {macro.steps.length-3} 步</div>}
+      </div></Row>
+      <MenuLink title="编辑宏" subtitle="按键、动作和延时" disabled={!idle||busy} onClick={()=>setEditor(macro)}/>
+      <MenuLink title="运行与触发" subtitle="直接回放、组合键、循环" disabled={!macro.steps.length} onClick={()=>go("play")}/>
+      <Action disabled={!idle||busy} onClick={()=>setEditor({name:macro.name+" 副本",steps:macro.steps})}>复制宏</Action>
+      <Action disabled={!idle||busy} onClick={()=>setConfirmDelete(true)}>删除宏</Action>
+      {confirmDelete&&<><Action disabled={busy||!idle} onClick={async()=>{setConfirmDelete(false);setBusy(true);try{const r=await deleteCall(macro.id);if(!r.ok)throw new Error(r.error||"删除失败");await refresh();go("macros");}catch(e){setError(String(e));}finally{setBusy(false);}}}>确认删除「{macro.name}」</Action><Action onClick={()=>setConfirmDelete(false)}>取消删除</Action></>}
+      </>:<Row><div style={subtle}>未选择宏，请返回宏列表。</div></Row>}
+    </PanelSection>
+  </>;
+  if(screen==="play")return <>
+    {header("macro","宏详情")}{(!idle||message)&&banner}
+    <PanelSection title="运行与触发">
+      <Row><div style={block}>{macro?.name??"未选择宏"}</div></Row>
+      <NumberEntry label="循环次数（0 = 无限）" value={repeats} set={setRepeats} max={100} disabled={!idle}/>
+      <NumberEntry label="循环间隔（毫秒）" value={gap} set={setGap} max={60000} disabled={!idle}/>
+      <Action disabled={!idle||!macro?.steps.length||busy} onClick={()=>void run(()=>playCall(device==="steam-menu"?"":device,selected,repeats,gap),true)}>3 秒后直接回放</Action>
+      <Row><DropdownItem label="游戏内触发组合键" disabled={!idle} selectedOption={trigger} rgOptions={TRIG.map(t=>option(t))} onChange={x=>setTrigger(x.data)}/></Row>
+      <Action disabled={!idle||!macro?.steps.length||busy||device==="steam-menu"} onClick={()=>void run(()=>armCall(device,selected,trigger,repeats,gap),true)}>启用快捷键</Action>
+      <Row><div style={subtle}>L3 + R3 停止或解除。找不到实体输入时，仅允许自动模式下最多 60 秒的有限直接回放。</div></Row>
+    </PanelSection>
+  </>;
+  if(screen==="back")return <>
+    {header("home","首页")}{(!idle||message)&&banner}
+    <PanelSection title={isLegion?"Legion Go S 背键":"Steam Deck 背键"}>
+      {BACK_KEYS.map(k=>{
+        const b=bindings[k],m=allMacros.find(x=>x.id===b?.macroId);
+        return <MenuLink key={k} title={k} subtitle={m?`${m.name} · ${b?.repeats===0?"无限":b?.repeats+" 次"}`:"未绑定"} disabled={!idle||busy||!status} onClick={()=>{setBindingKey(k);go("binding");}}/>;
+      })}
+      {bindingsDirty&&<Row><div style={{...subtle,color:"#ffd595"}}>有未保存的绑定修改</div></Row>}
+      <Action disabled={!idle||busy||!status||!bindingsDirty} onClick={()=>void run(()=>saveBackCall(cleanBindings))}>保存绑定</Action>
+      <Action disabled={!idle||busy||boundCount===0} onClick={()=>void run(()=>armBackCall(cleanBindings),true)}>保存并启用背键</Action>
+      <Row><div style={subtle}>再次按同一背键停止；按另一背键切换。L3 + R3 解除。重启后需重新启用。</div></Row>
+    </PanelSection>
+  </>;
+  if(screen==="binding")return <>
+    {header("back","背键绑定")}{(!idle||message)&&banner}
+    <PanelSection title={`配置 ${chosenBindingKey}`}>
+      <Row><DropdownItem label="关联宏" selectedOption={binding.macroId} disabled={!idle||busy}
+        rgOptions={[option("","不绑定"),...allMacros.filter(m=>m.steps.length>0).map(m=>option(m.id,m.name))]} onChange={v=>changeBinding(chosenBindingKey,{macroId:v.data})}/></Row>
+      {binding.macroId&&<>
+        <NumberEntry label="循环次数（0 = 无限）" value={binding.repeats} set={n=>changeBinding(chosenBindingKey,{repeats:n})} max={100} disabled={!idle}/>
+        <NumberEntry label="循环间隔（毫秒）" value={binding.gap} set={n=>changeBinding(chosenBindingKey,{gap:n})} max={60000} disabled={!idle}/>
+      </>}
+      <Action onClick={()=>go("back")}>完成配置</Action>
+    </PanelSection>
+  </>;
+  if(screen==="settings")return <>
+    {header(settingsParent,settingsParent==="record"?"录制宏":"首页")}{(!idle||message)&&banner}
+    <PanelSection title="输入与录制">
+      <Row><DropdownItem label="输入手柄" disabled={!idle||busy} selectedOption={device} rgOptions={inputOptions} onChange={x=>setDevice(x.data)}/></Row>
+      <Row><DropdownItem label="录制倒计时" disabled={!idle||busy} selectedOption={recordDelay} rgOptions={[3,5,10].map(n=>option(n,`${n} 秒`))} onChange={x=>setRecordDelay(x.data)}/></Row>
+      <Action disabled={!idle||busy} onClick={()=>void scan()}>刷新输入设备</Action>
+      <MenuLink title="设备诊断" subtitle="查看驱动、节点和权限" onClick={()=>go("diagnostics")}/>
+    </PanelSection>
+    <PanelSection title="软件">
+      <MenuLink title="软件更新" subtitle={`当前版本 v${VERSION}`} onClick={()=>go("update")}/>
+    </PanelSection>
+  </>;
+  if(screen==="diagnostics")return <>
+    {header("settings","设置")}{(!idle||message)&&banner}
+    <PanelSection title="输入设备诊断">
+      <Action disabled={!idle||busy} onClick={()=>void diagnose()}>{busy?"检查中…":"检查设备"}</Action>
+      {diagnostics&&<Row><div style={{...block,overflowWrap:"anywhere"}}>
+        <div style={{fontWeight:700}}>{diagnostics.native}</div>
+        <div style={subtle}>HID 节点：{diagnostics.paths.join("、")||"未找到"}</div>
+        <div style={subtle}>系统 HID：{diagnostics.hidNodes?.join("、")||"无"}</div>
+        <div style={subtle}>系统 event：{diagnostics.eventNodes?.join("、")||"无"}</div>
+        <div style={subtle}>evdev：{diagnostics.evdev.join("、")||"未找到"}</div>
+        <div style={subtle}>Root：{diagnostics.root?"是":"否"}（UID {diagnostics.uid}） · /dev/uinput：{diagnostics.uinput?"存在":"不存在"}</div>
+      </div></Row>}
+    </PanelSection>
+  </>;
+  return <>
+    {header("settings","设置")}{(!idle||message)&&banner}
+    <PanelSection title="软件更新">
+      <Row><div style={block}><div style={{fontSize:20,fontWeight:700}}>v{VERSION}</div>
+        <div style={subtle}>{updateInfo?(updateInfo.available?`发现新版本 v${updateInfo.latest}`:"已是最新版本"):"当前安装版本"}</div>
+      </div></Row>
+      <Action disabled={busy||!idle} onClick={()=>void checkUpdate()}>{busy?"处理中…":"检查更新"}</Action>
+      {updateInfo?.available&&<>
+        <Action disabled={busy||!idle||!canInstallUpdate()} onClick={()=>void installUpdate()}>更新到 v{updateInfo.latest}</Action>
+        <Row><div style={subtle}>Decky 将显示安装确认，并验证下载包的 SHA-256；确认后更新并重新加载插件。</div></Row>
+      </>}
+      {(!canInstallUpdate()||error)&&<Row><div style={{...subtle,overflowWrap:"anywhere"}}>如果插件内更新不可用，可在 Decky 中使用原安装地址：{LATEST_URL}</div></Row>}
+    </PanelSection>
+  </>;
+
 }
 
 export default definePlugin(()=>({

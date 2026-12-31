@@ -1,6 +1,7 @@
 """DeckMacro: local controller macro recorder and editor for Decky.
 
-No network access, no exclusive input grab. Linux x86_64 evdev/uinput.
+No exclusive input grab. Linux x86_64 evdev/uinput.
+Network is used only for an explicit GitHub update check.
 """
 import asyncio
 import copy
@@ -8,6 +9,8 @@ import fcntl
 import glob
 import json
 import os
+import re
+import urllib.request
 import select
 import struct
 import threading
@@ -19,6 +22,46 @@ try:
     import decky
 except ImportError:
     decky = None
+
+RELEASE_API = "https://api.github.com/repos/Lukeca12/DeckMacro/releases/latest"
+RELEASE_BASE = "https://github.com/Lukeca12/DeckMacro/releases/download/"
+VERSION = "0.3.0"
+
+def version_tuple(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", value):
+        raise ValueError("无效的发布版本")
+    return tuple(int(part) for part in value.split("."))
+
+def parse_release(data, current=VERSION):
+    if not isinstance(data, dict) or data.get("draft") or data.get("prerelease"):
+        raise ValueError("没有找到正式发布版本")
+    tag = data.get("tag_name", "")
+    if not isinstance(tag, str) or not tag.startswith("v"):
+        raise ValueError("GitHub 发布标签无效")
+    latest = tag[1:]
+    available = version_tuple(latest) > version_tuple(current)
+    result = {"current": current, "latest": latest, "available": available}
+    if available:
+        url = RELEASE_BASE + tag + "/DeckMacro.zip"
+        assets = data.get("assets", [])
+        if not isinstance(assets, list):
+            raise ValueError("发布附件格式无效")
+        asset = next((x for x in assets if isinstance(x, dict) and x.get("name") == "DeckMacro.zip"
+                      and x.get("browser_download_url") == url), None)
+        digest = asset.get("digest", "") if asset else ""
+        if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+            raise ValueError("新版尚未提供有效的 ZIP 校验值；请稍后重试")
+        result.update(url=url, sha256=digest[7:].lower())
+    return result
+
+def check_release():
+    req = urllib.request.Request(RELEASE_API, headers={"User-Agent": "DeckMacro/" + VERSION,
+                                 "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=12) as response:
+        raw = response.read(512*1024+1)
+    if len(raw) > 512*1024:
+        raise ValueError("GitHub 发布信息过大")
+    return parse_release(json.loads(raw))
 
 EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
 EVENT = struct.Struct("@llHHi")
@@ -1068,6 +1111,9 @@ class Plugin:
     async def _unload(self):
         if hasattr(self, "engine"):
             await asyncio.to_thread(self.engine.close)
+
+    async def check_update(self):
+        return await asyncio.to_thread(self._run, check_release)
 
     async def state(self, revision=None):
         return self.engine.status(revision)

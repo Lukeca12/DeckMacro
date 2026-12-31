@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.3.0 — Organized interface and in-plugin updates
+
+- Four-entry home; separate record, macro library, macro detail, playback, rear-key settings, diagnostics and update pages.
+- Separate macro timeline and per-step editor, with paginated macro list.
+- Explicit GitHub release check, numeric version comparison and SHA-256 validation; request Decky Loader native update confirmation. No custom installer.
+- 40 backend tests pass and TypeScript/rollup build pass; Decky UI and self-update require physical-device verification.
+
 ## v0.2.3 — Legion Go S support and live recording
 
 - Read Legion Go S physical HID and InputPlumber virtual Deck HID (28de:12ff).
