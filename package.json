@@ -1,6 +1,6 @@
 {
   "name": "deckmacro",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Steam Deck controller macro recorder and editor",
   "main": "index.js",
   "scripts": {

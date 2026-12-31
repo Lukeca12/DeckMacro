@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
-import { ButtonItem, DropdownItem, PanelSection, PanelSectionRow, TextField, Navigation, Focusable, GamepadEvent } from "@decky/ui";
-import { callable, definePlugin, toaster } from "@decky/api";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ButtonItem, DropdownItem, PanelSection, PanelSectionRow, TextField, Navigation, Focusable, GamepadEvent, getGamepadNavigationTrees } from "@decky/ui";
+import { callable, definePlugin, toaster, useQuickAccessVisible } from "@decky/api";
 import { VERSION, LATEST_URL, UpdateInfo, canInstallUpdate, requestUpdate } from "./updater";
 
 import { type Step, duration, uniformTiming, hasOverlap } from "./timing";
+import { consumeNavigation, installRecordGuard, findRecordNode } from "./recordGuard";
 type Macro = { id?: string; name: string; steps: Step[] };
 type BackKey = "L4" | "L5" | "R4" | "R5" | "Y1" | "Y2";
 type TriggerMode = "once" | "toggle" | "hold";
@@ -213,6 +214,7 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
 const UI_BUTTONS:Record<number,string> = {1:"A",2:"B",3:"X",4:"Y",5:"L1",6:"R1",7:"L2",8:"R2",9:"Up",10:"Down",11:"Left",12:"Right",13:"View",14:"Menu",15:"L3",16:"R3"};
 type Screen = "home" | "record" | "macros" | "macro" | "play" | "back" | "binding" | "pickMacro" | "settings" | "diagnostics" | "update";
 function Content(){
+  const quickAccessVisible=useQuickAccessVisible();
   const [screen,setScreen]=useState<Screen>("home");
   const [settingsParent,setSettingsParent]=useState<Screen>("home");
   const [macroPage,setMacroPage]=useState(0);
@@ -233,6 +235,10 @@ function Content(){
   const [gap,setGap]=useState(250);
   const [recordDelay,setRecordDelay]=useState(3);
   const [recordView,setRecordView]=useState(false);
+  const [recordStarting,setRecordStarting]=useState(false);
+  const recordSurface=useRef<HTMLDivElement|null>(null);
+  const recordEdge=useRef<(event:GamepadEvent,down:boolean)=>void>(()=>{});
+  const recoverRecordFocus=useRef<()=>void>(()=>{});
   const [cancelled,setCancelled]=useState(false);
   const pendingEdges=useRef<Promise<unknown>>(Promise.resolve());
   const localHeld=useRef(new Set<string>());
@@ -365,12 +371,12 @@ function Content(){
   async function startRecording(){
     setBusy(true);setError("");setCancelled(false);localHeld.current.clear();
     pendingEdges.current=Promise.resolve();
+    setRecordStarting(true);setRecordView(true);recordingRef.current=true;
     try{
       const r=await recordCall(device,recordDelay);
       if(!r.ok)throw new Error(r.error||"开始录制失败");
-      recordingRef.current=true;setRecordView(true);
       await refresh();
-    }catch(e){setError(String(e));toast(String(e));}finally{setBusy(false);}
+    }catch(e){recordingRef.current=false;setRecordView(false);setError(String(e));toast(String(e));}finally{setRecordStarting(false);setBusy(false);}
   }
   async function finishRecording(discard=false){
     setBusy(true);recordingRef.current=false;
@@ -383,9 +389,10 @@ function Content(){
     }catch(e){setError(String(e));}
     finally{setBusy(false);}
   }
-  const recordActive=active==="countdown"||active==="recording";
+  const recordActive=recordStarting||active==="countdown"||active==="recording";
   function capture(evt:GamepadEvent,down:boolean){
-    evt.preventDefault();evt.stopPropagation();
+    if(evt.detail?.button===27||evt.detail?.button===28)return;
+    consumeNavigation(evt);
     if(statusRef.current?.mode!=="recording"||!statusRef.current?.source.includes("Steam 菜单按键")||busy)return;
     const button=UI_BUTTONS[evt.detail?.button];
     if(!button||evt.detail?.is_repeat||localHeld.current.has(button)===down)return;
@@ -396,7 +403,42 @@ function Content(){
       if(!r.ok)throw new Error(r.error||"输入上传失败");
     }).catch(e=>setError(String(e)));
   }
-  const consume=(e:GamepadEvent)=>{e.preventDefault();e.stopPropagation();};
+  recordEdge.current=capture;
+  const consume=(e:Event)=>{
+    const button=(e as GamepadEvent).detail?.button;
+    if(button===27||button===28)return;
+    consumeNavigation(e);recoverRecordFocus.current();
+  };
+  useLayoutEffect(()=>{
+    const surface=recordSurface.current;
+    if(!recordActive||!quickAccessVisible||!surface)return;
+    const doc=surface.ownerDocument;
+    const win=doc.defaultView;
+    let stopped=false,frame:number|undefined,node:any;
+    const recover=()=>{
+      if(stopped||frame!==undefined||!win||doc.hidden||!surface.isConnected)return;
+      frame=win.requestAnimationFrame(()=>{
+        frame=undefined;
+        if(stopped||doc.hidden||!surface.isConnected)return;
+        try{
+          // Prefer Steam's real focus tree over DOM .focus().
+          node=node??findRecordNode(getGamepadNavigationTrees(),surface);
+          if(node){
+            if(!surface.classList.contains("gpfocus")&&!surface.classList.contains("Focus"))node.BTakeFocus();
+          }else if(!surface.contains(doc.activeElement)){
+            surface.focus({preventScroll:true});
+          }
+        }catch{/* Capture guard still protects navigation if a Steam API changed. */}
+      });
+    };
+    recoverRecordFocus.current=recover;
+    const cleanup=installRecordGuard(doc,surface,(e,down)=>recordEdge.current(e as GamepadEvent,down),recover);
+    recover();
+    return ()=>{
+      stopped=true;cleanup();recoverRecordFocus.current=()=>{};
+      if(frame!==undefined)win?.cancelAnimationFrame(frame);
+    };
+  },[recordActive,quickAccessVisible]);
   if(recordView||recordActive){
     const recSteps=status?.recordSteps??[];
     const count=status?.recordCount??0;
@@ -405,13 +447,13 @@ function Content(){
     return <>
       <PanelSection title="实时录制">
         <Row><div style={{...block,borderLeft:`3px solid ${recordActive?"#ff7075":"#6fe2bc"}`}}>
-          <div style={{fontSize:19,fontWeight:700}}>{active==="countdown"?`准备中 · ${Math.ceil(status?.countdown??0)}s`:active==="recording"?"● 正在录制":cancelled?"已取消":saved?"录制已保存":"录制已结束"}</div>
+          <div style={{fontSize:19,fontWeight:700}}>{recordStarting?"正在连接手柄…":active==="countdown"?`准备中 · ${Math.ceil(status?.countdown??0)}s`:active==="recording"?"● 正在录制":cancelled?"已取消":saved?"录制已保存":"录制已结束"}</div>
           <div style={subtle}>{status?.source||"正在连接输入设备"}</div>
           <div style={{fontSize:20,marginTop:8,fontWeight:600}}>{count} 个动作 {active==="recording"&&` · ${((status?.recordElapsed??0)/1000).toFixed(1)}s`}</div>
         </div></Row>
         {(error||status?.error)&&<Row><div style={{color:"#ffaaaa"}}>{error||status?.error}</div></Row>}
-        {recordActive?<Row><Focusable preferredFocus onButtonDown={e=>capture(e,true)} onButtonUp={e=>capture(e,false)} onOKButton={consume} onCancelButton={consume} onSecondaryButton={consume} onOptionsButton={consume} onGamepadDirection={consume} onActivate={e=>{e.preventDefault();e.stopPropagation();}} onCancel={e=>{e.preventDefault();e.stopPropagation();}} style={{width:"100%",...block}}>
-          <div style={subtle}>按手柄任意支持的按键。使用触摸屏停止，或同时按 L3 + R3。录制期间尽量保持焦点在此区域。</div>
+        {recordActive?<Row><Focusable ref={recordSurface} preferredFocus tabIndex={0} onButtonDown={e=>{capture(e,true);recoverRecordFocus.current();}} onButtonUp={e=>{capture(e,false);recoverRecordFocus.current();}} onOKButton={consume} onCancelButton={consume} onSecondaryButton={consume} onOptionsButton={consume} onMenuButton={consume} onGamepadDirection={consume} onGamepadBlur={()=>recoverRecordFocus.current()} onActivate={consume} onCancel={consume} style={{width:"100%",...block}}>
+          <div style={subtle}>按手柄任意支持的按键。使用触摸屏停止，或同时按 L3 + R3。录制期间手柄不会用于菜单导航。Steam / 快捷菜单键仍可退出。</div>
           <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:5,margin:"12px 0"}}>
             {BTN.map(b=><div key={b} style={{padding:"7px 1px",textAlign:"center",borderRadius:5,fontWeight:600,background:status?.recordHeld?.includes(b)?"#4f9e79":"#293745",color:"white"}}>{btnLabel(b)}</div>)}
           </div>
@@ -420,8 +462,8 @@ function Content(){
             {recSteps.slice().reverse().map((s,i)=><div key={count-i} style={{display:"flex",justifyContent:"space-between",padding:"5px 0",borderBottom:"1px solid #344657",fontSize:13}}><span>{count-i}. {stepsLabel(s)}</span><span>{s.delay}ms</span></div>)}
           </div>
           <div style={{display:"flex",gap:6,marginTop:12}}>
-            <button tabIndex={-1} disabled={busy} onPointerUp={()=>void finishRecording(false)} style={{flex:1,padding:"11px 4px",background:"#397aa2",color:"white",border:0,borderRadius:6}}>停止并保存</button>
-            <button tabIndex={-1} disabled={busy} onPointerUp={()=>void finishRecording(true)} style={{flex:1,padding:"11px 4px",background:"#394857",color:"white",border:0,borderRadius:6}}>取消录制</button>
+            <div role="button" aria-disabled={busy} onPointerUp={()=>{if(!busy)void finishRecording(false);}} style={{flex:1,padding:"11px 4px",background:"#397aa2",color:"white",border:0,borderRadius:6}}>停止并保存</div>
+            <div role="button" aria-disabled={busy} onPointerUp={()=>{if(!busy)void finishRecording(true);}} style={{flex:1,padding:"11px 4px",background:"#394857",color:"white",border:0,borderRadius:6}}>取消录制</div>
           </div>
         </Focusable></Row>:<>
           {recSteps.slice().reverse().map((s,i)=><Row key={count-i}><div style={{...block,display:"flex",justifyContent:"space-between",width:"100%"}}><span>{count-i}. {stepsLabel(s)}</span><span>{s.delay} ms</span></div></Row>)}

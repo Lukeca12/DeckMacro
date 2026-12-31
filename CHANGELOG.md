@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.4 — Recording navigation isolation
+
+- Capture gamepad and synthetic navigation events during recording in the current QAM window, keep the recording focus, and leave system escape buttons available.
+- Touch-only save/cancel controls while recording; restore ordinary navigation when recording ends or the panel is hidden.
+- 51 backend, 8 timing and 6 navigation guard tests pass; real Steam navigation verification pending.
+
 ## v0.3.3 — Secure SteamOS CA trust fix
 
 - Explicitly load OS CA bundles for update HTTPS checks, preserving certificate and hostname verification.

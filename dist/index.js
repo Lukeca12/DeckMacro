@@ -17,13 +17,14 @@ if (api._version != API_VERSION) {
 }
 const callable = api.callable;
 const toaster = api.toaster;
+const useQuickAccessVisible = api.useQuickAccessVisible;
 const definePlugin = (fn) => {
     return (...args) => {
         return fn(...args);
     };
 };
 
-const VERSION = "0.3.3";
+const VERSION = "0.3.4";
 const LATEST_URL = "https://github.com/Lukeca12/DeckMacro/releases/latest/download/DeckMacro.zip";
 function canInstallUpdate() {
     return typeof DeckyBackend !== "undefined" && typeof DeckyBackend?.call === "function";
@@ -75,6 +76,82 @@ function hasOverlap(steps) {
             return true;
     }
     return false;
+}
+
+const EDGES = ["vgp_onbuttondown", "vgp_onbuttonup"];
+const ACTIONS = ["vgp_ondirection", "vgp_onactivate", "vgp_oncancel", "vgp_onok", "vgp_onsecondary", "vgp_onoptions", "vgp_onmenu"];
+const NAV_KEYS = new Set(["Enter", " ", "Escape", "Backspace", "Tab", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "GamepadA", "GamepadB", "GamepadX", "GamepadY"]);
+const SYSTEM = new Set([27, 28]); // Steam / Quick Access remain escape routes.
+function consumeNavigation(event) {
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+}
+function installRecordGuard(doc, surface, edge, recover) {
+    const target = doc.defaultView ?? doc;
+    const active = () => surface.isConnected && !doc.hidden && surface.getClientRects().length > 0;
+    const gamepad = (event) => {
+        if (!active())
+            return;
+        const e = event;
+        if (SYSTEM.has(e.detail?.button))
+            return;
+        consumeNavigation(e);
+        if (EDGES.includes(e.type))
+            edge(e, e.type === EDGES[0]);
+        recover();
+    };
+    const key = (event) => {
+        if (active() && NAV_KEYS.has(event.key)) {
+            consumeNavigation(event);
+            recover();
+        }
+    };
+    const click = (event) => {
+        // Controller activation can also synthesize a click on the header Back
+        // button. Real touch/pointer actions (including stop/save) are allowed.
+        if (active() && event.detail === 0) {
+            consumeNavigation(event);
+            recover();
+        }
+    };
+    const blur = () => { if (active())
+        recover(); };
+    const options = { capture: true, passive: false };
+    for (const name of [...EDGES, ...ACTIONS])
+        target.addEventListener(name, gamepad, options);
+    for (const name of ["keydown", "keyup"])
+        target.addEventListener(name, key, options);
+    target.addEventListener("click", click, options);
+    surface.addEventListener("vgp_onblur", blur);
+    return () => {
+        for (const name of [...EDGES, ...ACTIONS])
+            target.removeEventListener(name, gamepad, options);
+        for (const name of ["keydown", "keyup"])
+            target.removeEventListener(name, key, options);
+        target.removeEventListener("click", click, options);
+        surface.removeEventListener("vgp_onblur", blur);
+    };
+}
+// Steam's navigation focus is separate from DOM focus. Match only our own
+// recorder element; never move focus to unrelated menu nodes.
+function findRecordNode(trees, surface) {
+    if (!Array.isArray(trees))
+        return undefined;
+    const seen = new Set();
+    const queue = trees.map(t => t?.Root ?? t?.m_Root).filter(Boolean);
+    for (let i = 0; i < queue.length && i < 10000; i++) {
+        const n = queue[i];
+        if (!n || seen.has(n))
+            continue;
+        seen.add(n);
+        if ((n.Element ?? n.m_element) === surface && typeof n.BTakeFocus === "function")
+            return n;
+        const children = n.Children ?? n.m_rgChildren ?? n.m_Children;
+        if (Array.isArray(children))
+            queue.push(...children);
+    }
+    return undefined;
 }
 
 const MODES = { once: "按一下 · 执行一次", toggle: "按一下 · 循环，再按停止", hold: "按住 · 循环，松开停止" };
@@ -211,6 +288,7 @@ function Editor({ macro, onBack, onSaved }) {
 }
 const UI_BUTTONS = { 1: "A", 2: "B", 3: "X", 4: "Y", 5: "L1", 6: "R1", 7: "L2", 8: "R2", 9: "Up", 10: "Down", 11: "Left", 12: "Right", 13: "View", 14: "Menu", 15: "L3", 16: "R3" };
 function Content() {
+    const quickAccessVisible = useQuickAccessVisible();
     const [screen, setScreen] = SP_REACT.useState("home");
     const [settingsParent, setSettingsParent] = SP_REACT.useState("home");
     const [macroPage, setMacroPage] = SP_REACT.useState(0);
@@ -231,6 +309,10 @@ function Content() {
     const [gap, setGap] = SP_REACT.useState(250);
     const [recordDelay, setRecordDelay] = SP_REACT.useState(3);
     const [recordView, setRecordView] = SP_REACT.useState(false);
+    const [recordStarting, setRecordStarting] = SP_REACT.useState(false);
+    const recordSurface = SP_REACT.useRef(null);
+    const recordEdge = SP_REACT.useRef(() => { });
+    const recoverRecordFocus = SP_REACT.useRef(() => { });
     const [cancelled, setCancelled] = SP_REACT.useState(false);
     const pendingEdges = SP_REACT.useRef(Promise.resolve());
     const localHeld = SP_REACT.useRef(new Set());
@@ -438,19 +520,23 @@ function Content() {
         setCancelled(false);
         localHeld.current.clear();
         pendingEdges.current = Promise.resolve();
+        setRecordStarting(true);
+        setRecordView(true);
+        recordingRef.current = true;
         try {
             const r = await recordCall(device, recordDelay);
             if (!r.ok)
                 throw new Error(r.error || "开始录制失败");
-            recordingRef.current = true;
-            setRecordView(true);
             await refresh();
         }
         catch (e) {
+            recordingRef.current = false;
+            setRecordView(false);
             setError(String(e));
             toast(String(e));
         }
         finally {
+            setRecordStarting(false);
             setBusy(false);
         }
     }
@@ -472,10 +558,11 @@ function Content() {
             setBusy(false);
         }
     }
-    const recordActive = active === "countdown" || active === "recording";
+    const recordActive = recordStarting || active === "countdown" || active === "recording";
     function capture(evt, down) {
-        evt.preventDefault();
-        evt.stopPropagation();
+        if (evt.detail?.button === 27 || evt.detail?.button === 28)
+            return;
+        consumeNavigation(evt);
         if (statusRef.current?.mode !== "recording" || !statusRef.current?.source.includes("Steam 菜单按键") || busy)
             return;
         const button = UI_BUTTONS[evt.detail?.button];
@@ -492,14 +579,62 @@ function Content() {
                 throw new Error(r.error || "输入上传失败");
         }).catch(e => setError(String(e)));
     }
-    const consume = (e) => { e.preventDefault(); e.stopPropagation(); };
+    recordEdge.current = capture;
+    const consume = (e) => {
+        const button = e.detail?.button;
+        if (button === 27 || button === 28)
+            return;
+        consumeNavigation(e);
+        recoverRecordFocus.current();
+    };
+    SP_REACT.useLayoutEffect(() => {
+        const surface = recordSurface.current;
+        if (!recordActive || !quickAccessVisible || !surface)
+            return;
+        const doc = surface.ownerDocument;
+        const win = doc.defaultView;
+        let stopped = false, frame, node;
+        const recover = () => {
+            if (stopped || frame !== undefined || !win || doc.hidden || !surface.isConnected)
+                return;
+            frame = win.requestAnimationFrame(() => {
+                frame = undefined;
+                if (stopped || doc.hidden || !surface.isConnected)
+                    return;
+                try {
+                    // Prefer Steam's real focus tree over DOM .focus().
+                    node = node ?? findRecordNode(DFL.getGamepadNavigationTrees(), surface);
+                    if (node) {
+                        if (!surface.classList.contains("gpfocus") && !surface.classList.contains("Focus"))
+                            node.BTakeFocus();
+                    }
+                    else if (!surface.contains(doc.activeElement)) {
+                        surface.focus({ preventScroll: true });
+                    }
+                }
+                catch { /* Capture guard still protects navigation if a Steam API changed. */ }
+            });
+        };
+        recoverRecordFocus.current = recover;
+        const cleanup = installRecordGuard(doc, surface, (e, down) => recordEdge.current(e, down), recover);
+        recover();
+        return () => {
+            stopped = true;
+            cleanup();
+            recoverRecordFocus.current = () => { };
+            if (frame !== undefined)
+                win?.cancelAnimationFrame(frame);
+        };
+    }, [recordActive, quickAccessVisible]);
     if (recordView || recordActive) {
         const recSteps = status?.recordSteps ?? [];
         const count = status?.recordCount ?? 0;
         const saved = status?.macros.find(m => m.id === status?.recordedId);
         if (!recordActive && recordingRef.current)
             recordingRef.current = false;
-        return SP_JSX.jsx(SP_JSX.Fragment, { children: SP_JSX.jsxs(DFL.PanelSection, { title: "\u5B9E\u65F6\u5F55\u5236", children: [SP_JSX.jsx(Row, { children: SP_JSX.jsxs("div", { style: { ...block, borderLeft: `3px solid ${recordActive ? "#ff7075" : "#6fe2bc"}` }, children: [SP_JSX.jsx("div", { style: { fontSize: 19, fontWeight: 700 }, children: active === "countdown" ? `准备中 · ${Math.ceil(status?.countdown ?? 0)}s` : active === "recording" ? "● 正在录制" : cancelled ? "已取消" : saved ? "录制已保存" : "录制已结束" }), SP_JSX.jsx("div", { style: subtle, children: status?.source || "正在连接输入设备" }), SP_JSX.jsxs("div", { style: { fontSize: 20, marginTop: 8, fontWeight: 600 }, children: [count, " \u4E2A\u52A8\u4F5C ", active === "recording" && ` · ${((status?.recordElapsed ?? 0) / 1000).toFixed(1)}s`] })] }) }), (error || status?.error) && SP_JSX.jsx(Row, { children: SP_JSX.jsx("div", { style: { color: "#ffaaaa" }, children: error || status?.error }) }), recordActive ? SP_JSX.jsx(Row, { children: SP_JSX.jsxs(DFL.Focusable, { preferredFocus: true, onButtonDown: e => capture(e, true), onButtonUp: e => capture(e, false), onOKButton: consume, onCancelButton: consume, onSecondaryButton: consume, onOptionsButton: consume, onGamepadDirection: consume, onActivate: e => { e.preventDefault(); e.stopPropagation(); }, onCancel: e => { e.preventDefault(); e.stopPropagation(); }, style: { width: "100%", ...block }, children: [SP_JSX.jsx("div", { style: subtle, children: "\u6309\u624B\u67C4\u4EFB\u610F\u652F\u6301\u7684\u6309\u952E\u3002\u4F7F\u7528\u89E6\u6478\u5C4F\u505C\u6B62\uFF0C\u6216\u540C\u65F6\u6309 L3 + R3\u3002\u5F55\u5236\u671F\u95F4\u5C3D\u91CF\u4FDD\u6301\u7126\u70B9\u5728\u6B64\u533A\u57DF\u3002" }), SP_JSX.jsx("div", { style: { display: "grid", gridTemplateColumns: "repeat(4,1fr)", gap: 5, margin: "12px 0" }, children: BTN.map(b => SP_JSX.jsx("div", { style: { padding: "7px 1px", textAlign: "center", borderRadius: 5, fontWeight: 600, background: status?.recordHeld?.includes(b) ? "#4f9e79" : "#293745", color: "white" }, children: btnLabel(b) }, b)) }), SP_JSX.jsx("div", { style: subtle, children: count === 0 ? "等待第一次按键…" : "最近录制的动作（最多 40 条）" }), SP_JSX.jsx("div", { style: { maxHeight: 240, overflowY: "auto", marginTop: 6 }, children: recSteps.slice().reverse().map((s, i) => SP_JSX.jsxs("div", { style: { display: "flex", justifyContent: "space-between", padding: "5px 0", borderBottom: "1px solid #344657", fontSize: 13 }, children: [SP_JSX.jsxs("span", { children: [count - i, ". ", stepsLabel(s)] }), SP_JSX.jsxs("span", { children: [s.delay, "ms"] })] }, count - i)) }), SP_JSX.jsxs("div", { style: { display: "flex", gap: 6, marginTop: 12 }, children: [SP_JSX.jsx("button", { tabIndex: -1, disabled: busy, onPointerUp: () => void finishRecording(false), style: { flex: 1, padding: "11px 4px", background: "#397aa2", color: "white", border: 0, borderRadius: 6 }, children: "\u505C\u6B62\u5E76\u4FDD\u5B58" }), SP_JSX.jsx("button", { tabIndex: -1, disabled: busy, onPointerUp: () => void finishRecording(true), style: { flex: 1, padding: "11px 4px", background: "#394857", color: "white", border: 0, borderRadius: 6 }, children: "\u53D6\u6D88\u5F55\u5236" })] })] }) }) : SP_JSX.jsxs(SP_JSX.Fragment, { children: [recSteps.slice().reverse().map((s, i) => SP_JSX.jsx(Row, { children: SP_JSX.jsxs("div", { style: { ...block, display: "flex", justifyContent: "space-between", width: "100%" }, children: [SP_JSX.jsxs("span", { children: [count - i, ". ", stepsLabel(s)] }), SP_JSX.jsxs("span", { children: [s.delay, " ms"] })] }) }, count - i)), saved && SP_JSX.jsx(Action, { onClick: () => { setRecordView(false); setSelected(saved.id); go("macro"); setEditor(saved); }, children: "\u7F16\u8F91\u5F55\u5236\u7ED3\u679C / \u4FEE\u6539\u5EF6\u65F6" }), SP_JSX.jsx(Action, { onClick: () => { setRecordView(false); go("macros"); }, children: "\u8FD4\u56DE\u5B8F\u5217\u8868" })] })] }) });
+        return SP_JSX.jsx(SP_JSX.Fragment, { children: SP_JSX.jsxs(DFL.PanelSection, { title: "\u5B9E\u65F6\u5F55\u5236", children: [SP_JSX.jsx(Row, { children: SP_JSX.jsxs("div", { style: { ...block, borderLeft: `3px solid ${recordActive ? "#ff7075" : "#6fe2bc"}` }, children: [SP_JSX.jsx("div", { style: { fontSize: 19, fontWeight: 700 }, children: recordStarting ? "正在连接手柄…" : active === "countdown" ? `准备中 · ${Math.ceil(status?.countdown ?? 0)}s` : active === "recording" ? "● 正在录制" : cancelled ? "已取消" : saved ? "录制已保存" : "录制已结束" }), SP_JSX.jsx("div", { style: subtle, children: status?.source || "正在连接输入设备" }), SP_JSX.jsxs("div", { style: { fontSize: 20, marginTop: 8, fontWeight: 600 }, children: [count, " \u4E2A\u52A8\u4F5C ", active === "recording" && ` · ${((status?.recordElapsed ?? 0) / 1000).toFixed(1)}s`] })] }) }), (error || status?.error) && SP_JSX.jsx(Row, { children: SP_JSX.jsx("div", { style: { color: "#ffaaaa" }, children: error || status?.error }) }), recordActive ? SP_JSX.jsx(Row, { children: SP_JSX.jsxs(DFL.Focusable, { ref: recordSurface, preferredFocus: true, tabIndex: 0, onButtonDown: e => { capture(e, true); recoverRecordFocus.current(); }, onButtonUp: e => { capture(e, false); recoverRecordFocus.current(); }, onOKButton: consume, onCancelButton: consume, onSecondaryButton: consume, onOptionsButton: consume, onMenuButton: consume, onGamepadDirection: consume, onGamepadBlur: () => recoverRecordFocus.current(), onActivate: consume, onCancel: consume, style: { width: "100%", ...block }, children: [SP_JSX.jsx("div", { style: subtle, children: "\u6309\u624B\u67C4\u4EFB\u610F\u652F\u6301\u7684\u6309\u952E\u3002\u4F7F\u7528\u89E6\u6478\u5C4F\u505C\u6B62\uFF0C\u6216\u540C\u65F6\u6309 L3 + R3\u3002\u5F55\u5236\u671F\u95F4\u624B\u67C4\u4E0D\u4F1A\u7528\u4E8E\u83DC\u5355\u5BFC\u822A\u3002Steam / \u5FEB\u6377\u83DC\u5355\u952E\u4ECD\u53EF\u9000\u51FA\u3002" }), SP_JSX.jsx("div", { style: { display: "grid", gridTemplateColumns: "repeat(4,1fr)", gap: 5, margin: "12px 0" }, children: BTN.map(b => SP_JSX.jsx("div", { style: { padding: "7px 1px", textAlign: "center", borderRadius: 5, fontWeight: 600, background: status?.recordHeld?.includes(b) ? "#4f9e79" : "#293745", color: "white" }, children: btnLabel(b) }, b)) }), SP_JSX.jsx("div", { style: subtle, children: count === 0 ? "等待第一次按键…" : "最近录制的动作（最多 40 条）" }), SP_JSX.jsx("div", { style: { maxHeight: 240, overflowY: "auto", marginTop: 6 }, children: recSteps.slice().reverse().map((s, i) => SP_JSX.jsxs("div", { style: { display: "flex", justifyContent: "space-between", padding: "5px 0", borderBottom: "1px solid #344657", fontSize: 13 }, children: [SP_JSX.jsxs("span", { children: [count - i, ". ", stepsLabel(s)] }), SP_JSX.jsxs("span", { children: [s.delay, "ms"] })] }, count - i)) }), SP_JSX.jsxs("div", { style: { display: "flex", gap: 6, marginTop: 12 }, children: [SP_JSX.jsx("div", { role: "button", "aria-disabled": busy, onPointerUp: () => { if (!busy)
+                                                void finishRecording(false); }, style: { flex: 1, padding: "11px 4px", background: "#397aa2", color: "white", border: 0, borderRadius: 6 }, children: "\u505C\u6B62\u5E76\u4FDD\u5B58" }), SP_JSX.jsx("div", { role: "button", "aria-disabled": busy, onPointerUp: () => { if (!busy)
+                                                void finishRecording(true); }, style: { flex: 1, padding: "11px 4px", background: "#394857", color: "white", border: 0, borderRadius: 6 }, children: "\u53D6\u6D88\u5F55\u5236" })] })] }) }) : SP_JSX.jsxs(SP_JSX.Fragment, { children: [recSteps.slice().reverse().map((s, i) => SP_JSX.jsx(Row, { children: SP_JSX.jsxs("div", { style: { ...block, display: "flex", justifyContent: "space-between", width: "100%" }, children: [SP_JSX.jsxs("span", { children: [count - i, ". ", stepsLabel(s)] }), SP_JSX.jsxs("span", { children: [s.delay, " ms"] })] }) }, count - i)), saved && SP_JSX.jsx(Action, { onClick: () => { setRecordView(false); setSelected(saved.id); go("macro"); setEditor(saved); }, children: "\u7F16\u8F91\u5F55\u5236\u7ED3\u679C / \u4FEE\u6539\u5EF6\u65F6" }), SP_JSX.jsx(Action, { onClick: () => { setRecordView(false); go("macros"); }, children: "\u8FD4\u56DE\u5B8F\u5217\u8868" })] })] }) });
     }
     if (editor)
         return SP_JSX.jsx(Editor, { macro: editor, onBack: () => setEditor(null), onSaved: id => { setEditor(null); setSelected(id); go("macro"); void refresh(); } });

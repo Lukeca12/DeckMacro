@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch, MagicMock
 from main import parse_release, VERSION, RELEASE_BASE, update_ssl_context, check_release
 
-def release(tag="v0.3.4", digest="sha256:"+"a"*64):
+def release(tag="v0.3.5", digest="sha256:"+"a"*64):
     return {"tag_name":tag,"draft":False,"prerelease":False,"assets":[
         {"name":"DeckMacro.zip","browser_download_url":RELEASE_BASE+tag+"/DeckMacro.zip","digest":digest}
     ]}
@@ -17,7 +17,7 @@ class UpdateTests(unittest.TestCase):
         info=parse_release(release())
         self.assertTrue(info["available"])
         self.assertEqual(info["sha256"],"a"*64)
-        self.assertIn("v0.3.4",info["url"])
+        self.assertIn("v0.3.5",info["url"])
     def test_no_downgrade(self):
         for tag in ("v"+VERSION,"v0.2.9"):
             self.assertFalse(parse_release(release(tag))["available"])
@@ -33,7 +33,7 @@ class UpdateTests(unittest.TestCase):
         d=release();d["prerelease"]=True
         with self.assertRaises(ValueError):parse_release(d)
     def test_reject_bad_tags(self):
-        for tag in ("v0.3.4-beta","v../bad","0.3.1"):
+        for tag in ("v0.3.5-beta","v../bad","0.3.1"):
             with self.assertRaises(ValueError):parse_release(release(tag))
 
 
