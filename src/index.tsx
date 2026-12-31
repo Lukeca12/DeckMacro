@@ -5,6 +5,7 @@ import { VERSION, LATEST_URL, UpdateInfo, canInstallUpdate, requestUpdate } from
 
 import { type Step, duration, uniformTiming, hasOverlap } from "./timing";
 import { consumeNavigation, installRecordGuard, findRecordNode } from "./recordGuard";
+import { EDITOR_BUTTONS, EDITOR_ACTIONS, type EditorPicker, selectEditorOption } from "./editorSelection";
 type Macro = { id?: string; name: string; steps: Step[] };
 type BackKey = "L4" | "L5" | "R4" | "R5" | "Y1" | "Y2";
 type TriggerMode = "once" | "toggle" | "hold";
@@ -43,7 +44,7 @@ const armBackCall = callable<[BackBindings],Result>("arm_back");
 const playCall = callable<[string, string, number, number], Result>("play_macro");
 const stopCall = callable<[], Result>("stop");
 
-const BTN = ["A","B","X","Y","L1","R1","L2","R2","L3","R3","View","Menu","Up","Down","Left","Right"];
+const BTN = EDITOR_BUTTONS;
 const TRIG = ["L1+R1","View+Menu","L1+Y","R1+X","L3+Y"];
 const DISPLAY: Record<string,string> = {Up:"↑",Down:"↓",Left:"←",Right:"→",View:"View",Menu:"Menu"};
 const btnLabel = (b:string) => DISPLAY[b] || b;
@@ -88,6 +89,7 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
   const [draft,setDraft]=useState<Macro>(()=>({...macro,steps:macro.steps.map(s=>({...s}))}));
   const [selected,setSelected]=useState(0);
   const [stepOpen,setStepOpen]=useState(false);
+  const [picker,setPicker]=useState<EditorPicker>(null);
   const [timingOpen,setTimingOpen]=useState(false);
   const [downMs,setDownMs]=useState(50);
   const [upMs,setUpMs]=useState(50);
@@ -151,11 +153,27 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
   </>;
   const held=new Set<string>();
   for(const s of draft.steps){if(s.action==="down")held.add(s.button);else if(s.action==="up")held.delete(s.button);}
+  function choose(value:string){
+    if(!picker||!current)return;
+    try{
+      setSteps(selectEditorOption(draft.steps,selected,picker,value));
+      setPicker(null);
+    }catch(e){setError(String(e));}
+  }
+  if(stepOpen&&current&&picker)return <>
+    <Back onClick={()=>setPicker(null)} label={`返回步骤 ${selected+1}`}/>
+    <PanelSection title={picker==="button"?"选择按键":"选择动作"}>
+      <Row><div style={block}><div style={subtle}>步骤 {selected+1} / {draft.steps.length}</div><div>{stepsLabel(current)} · {current.delay} ms</div></div></Row>
+      {picker==="button"?BTN.map(b=><Action key={b} onClick={()=>choose(b)}>{current.button===b?"✓ ":""}{btnLabel(b)}</Action>):
+        EDITOR_ACTIONS.map(a=><Action key={a.value} onClick={()=>choose(a.value)}>{current.action===a.value?"✓ ":""}{a.label}</Action>)}
+      {error&&<Row><div style={{color:"#ffaaaa"}}>{error}</div></Row>}
+    </PanelSection>
+  </>;
   if(stepOpen&&current)return <>
     <Back onClick={()=>setStepOpen(false)} label="返回时间线"/>
     <PanelSection title={`步骤 ${selected+1} / ${draft.steps.length}`}>
-      <Row><DropdownItem label="动作" selectedOption={current.action} rgOptions={[option("tap","触发（按下再松开）"),option("down","按下"),option("up","松开"),option("wait","仅等待")]} onChange={x=>update({action:x.data,...(x.data==="tap"?{hold:current.hold??80}:{})})}/></Row>
-      {current.action!=="wait"&&<Row><DropdownItem label="按键" selectedOption={current.button} rgOptions={BTN.map(b=>option(b,btnLabel(b)))} onChange={x=>update({button:x.data})}/></Row>}
+      <MenuLink title="动作" subtitle={EDITOR_ACTIONS.find(a=>a.value===current.action)?.label} disabled={busy} onClick={()=>{setError("");setPicker("action");}}/>
+      {current.action!=="wait"&&<MenuLink title="按键" subtitle={btnLabel(current.button)} disabled={busy} onClick={()=>{setError("");setPicker("button");}}/>}
       <NumberEntry label="与上一步的间隔（毫秒）" value={current.delay} set={n=>update({delay:n})} max={600000}/>
       {current.action==="tap"&&<NumberEntry key={selected} label="按住时间（毫秒）" value={current.hold??80} set={n=>update({hold:n})} min={1} max={600000}/>}
       <Action onClick={()=>update({delay:Math.max(0,current.delay-100)})}>间隔 −100 ms</Action>
@@ -202,10 +220,11 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
       })}
       {pages>1&&<><Action onClick={()=>setSelected(Math.max(0,(page-1)*pageSize))} disabled={page===0}>上一页</Action>
       <Action onClick={()=>setSelected(Math.min(draft.steps.length-1,(page+1)*pageSize))} disabled={page+1>=pages}>下一页</Action>
-      <Row><DropdownItem label="跳到步骤" selectedOption={selected} rgOptions={draft.steps.map((s,i)=>option(i,`${i+1}. ${stepsLabel(s)} · ${s.delay} ms`))} onChange={x=>{setSelected(x.data);setStepOpen(true);}}/></Row></>}
+      <NumberEntry label="跳到步骤" value={selected+1} min={1} max={draft.steps.length} set={n=>setSelected(n-1)}/>
+      <Action onClick={()=>setStepOpen(true)}>编辑第 {selected+1} 步</Action></>}
     </PanelSection>
     <PanelSection title="添加动作">
-      <Action onClick={()=>{const next=[...draft.steps,blank()];setSteps(next);setSelected(next.length-1);setStepOpen(true);}} disabled={draft.steps.length>=6000}>＋ 添加按键</Action>
+      <Action onClick={()=>{const next=[...draft.steps,blank()];setSteps(next);setSelected(next.length-1);setStepOpen(true);setPicker("button");}} disabled={draft.steps.length>=6000}>＋ 添加按键</Action>
       <Action onClick={()=>{const next=[...draft.steps,{button:"A",action:"wait" as const,delay:1000}];setSteps(next);setSelected(next.length-1);setStepOpen(true);}} disabled={draft.steps.length>=6000}>＋ 添加等待</Action>
     </PanelSection>
   </>;

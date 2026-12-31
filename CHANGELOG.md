@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.5 — In-editor manual button selection
+
+- Replace editor dropdowns with dedicated in-editor button and action selection pages, and numeric jump-to-step.
+- Add-key opens its picker directly, returning to the same step without changing unrelated actions or delays.
+- 69 automated tests pass; real-device menu navigation verification pending.
+
 ## v0.3.4 — Recording navigation isolation
 
 - Capture gamepad and synthetic navigation events during recording in the current QAM window, keep the recording focus, and leave system escape buttons available.

@@ -24,7 +24,7 @@ const definePlugin = (fn) => {
     };
 };
 
-const VERSION = "0.3.4";
+const VERSION = "0.3.5";
 const LATEST_URL = "https://github.com/Lukeca12/DeckMacro/releases/latest/download/DeckMacro.zip";
 function canInstallUpdate() {
     return typeof DeckyBackend !== "undefined" && typeof DeckyBackend?.call === "function";
@@ -154,6 +154,29 @@ function findRecordNode(trees, surface) {
     return undefined;
 }
 
+const EDITOR_BUTTONS = ["A", "B", "X", "Y", "L1", "R1", "L2", "R2", "L3", "R3", "View", "Menu", "Up", "Down", "Left", "Right"];
+const EDITOR_ACTIONS = [
+    { value: "tap", label: "触发（按下再松开）" },
+    { value: "down", label: "按下" },
+    { value: "up", label: "松开" },
+    { value: "wait", label: "仅等待" },
+];
+// Selection updates only the intended draft step. No backend call, no Steam
+// dropdown/modal navigation, and no mutation of other actions or timing.
+function selectEditorOption(steps, index, picker, value) {
+    if (!Number.isInteger(index) || index < 0 || index >= steps.length)
+        throw new Error("无效步骤");
+    if (picker === "button") {
+        if (!EDITOR_BUTTONS.some(b => b === value))
+            throw new Error("不支持的按键");
+        return steps.map((s, i) => i === index ? { ...s, button: value } : s);
+    }
+    const action = EDITOR_ACTIONS.find(a => a.value === value)?.value;
+    if (!action)
+        throw new Error("不支持的动作");
+    return steps.map((s, i) => i !== index ? s : { ...s, action, ...(action === "tap" ? { hold: s.hold ?? 80 } : {}) });
+}
+
 const MODES = { once: "按一下 · 执行一次", toggle: "按一下 · 循环，再按停止", hold: "按住 · 循环，松开停止" };
 const modeOf = (b) => b.mode ?? (b.repeats === 0 ? "toggle" : "once");
 const DECK_KEYS = ["L4", "L5", "R4", "R5"];
@@ -173,7 +196,7 @@ const saveBackCall = callable("save_back_bindings");
 const armBackCall = callable("arm_back");
 const playCall = callable("play_macro");
 const stopCall = callable("stop");
-const BTN = ["A", "B", "X", "Y", "L1", "R1", "L2", "R2", "L3", "R3", "View", "Menu", "Up", "Down", "Left", "Right"];
+const BTN = EDITOR_BUTTONS;
 const TRIG = ["L1+R1", "View+Menu", "L1+Y", "R1+X", "L3+Y"];
 const DISPLAY = { Up: "↑", Down: "↓", Left: "←", Right: "→", View: "View", Menu: "Menu" };
 const btnLabel = (b) => DISPLAY[b] || b;
@@ -206,6 +229,7 @@ function Editor({ macro, onBack, onSaved }) {
     const [draft, setDraft] = SP_REACT.useState(() => ({ ...macro, steps: macro.steps.map(s => ({ ...s })) }));
     const [selected, setSelected] = SP_REACT.useState(0);
     const [stepOpen, setStepOpen] = SP_REACT.useState(false);
+    const [picker, setPicker] = SP_REACT.useState(null);
     const [timingOpen, setTimingOpen] = SP_REACT.useState(false);
     const [downMs, setDownMs] = SP_REACT.useState(50);
     const [upMs, setUpMs] = SP_REACT.useState(50);
@@ -279,12 +303,26 @@ function Editor({ macro, onBack, onSaved }) {
         else if (s.action === "up")
             held.delete(s.button);
     }
+    function choose(value) {
+        if (!picker || !current)
+            return;
+        try {
+            setSteps(selectEditorOption(draft.steps, selected, picker, value));
+            setPicker(null);
+        }
+        catch (e) {
+            setError(String(e));
+        }
+    }
+    if (stepOpen && current && picker)
+        return SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(Back, { onClick: () => setPicker(null), label: `返回步骤 ${selected + 1}` }), SP_JSX.jsxs(DFL.PanelSection, { title: picker === "button" ? "选择按键" : "选择动作", children: [SP_JSX.jsx(Row, { children: SP_JSX.jsxs("div", { style: block, children: [SP_JSX.jsxs("div", { style: subtle, children: ["\u6B65\u9AA4 ", selected + 1, " / ", draft.steps.length] }), SP_JSX.jsxs("div", { children: [stepsLabel(current), " \u00B7 ", current.delay, " ms"] })] }) }), picker === "button" ? BTN.map(b => SP_JSX.jsxs(Action, { onClick: () => choose(b), children: [current.button === b ? "✓ " : "", btnLabel(b)] }, b)) :
+                            EDITOR_ACTIONS.map(a => SP_JSX.jsxs(Action, { onClick: () => choose(a.value), children: [current.action === a.value ? "✓ " : "", a.label] }, a.value)), error && SP_JSX.jsx(Row, { children: SP_JSX.jsx("div", { style: { color: "#ffaaaa" }, children: error }) })] })] });
     if (stepOpen && current)
-        return SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(Back, { onClick: () => setStepOpen(false), label: "\u8FD4\u56DE\u65F6\u95F4\u7EBF" }), SP_JSX.jsxs(DFL.PanelSection, { title: `步骤 ${selected + 1} / ${draft.steps.length}`, children: [SP_JSX.jsx(Row, { children: SP_JSX.jsx(DFL.DropdownItem, { label: "\u52A8\u4F5C", selectedOption: current.action, rgOptions: [option("tap", "触发（按下再松开）"), option("down", "按下"), option("up", "松开"), option("wait", "仅等待")], onChange: x => update({ action: x.data, ...(x.data === "tap" ? { hold: current.hold ?? 80 } : {}) }) }) }), current.action !== "wait" && SP_JSX.jsx(Row, { children: SP_JSX.jsx(DFL.DropdownItem, { label: "\u6309\u952E", selectedOption: current.button, rgOptions: BTN.map(b => option(b, btnLabel(b))), onChange: x => update({ button: x.data }) }) }), SP_JSX.jsx(NumberEntry, { label: "\u4E0E\u4E0A\u4E00\u6B65\u7684\u95F4\u9694\uFF08\u6BEB\u79D2\uFF09", value: current.delay, set: n => update({ delay: n }), max: 600000 }), current.action === "tap" && SP_JSX.jsx(NumberEntry, { label: "\u6309\u4F4F\u65F6\u95F4\uFF08\u6BEB\u79D2\uFF09", value: current.hold ?? 80, set: n => update({ hold: n }), min: 1, max: 600000 }, selected), SP_JSX.jsx(Action, { onClick: () => update({ delay: Math.max(0, current.delay - 100) }), children: "\u95F4\u9694 \u2212100 ms" }), SP_JSX.jsx(Action, { onClick: () => update({ delay: Math.min(600000, current.delay + 100) }), children: "\u95F4\u9694 +100 ms" }), SP_JSX.jsx(Action, { onClick: () => setSelected(selected - 1), disabled: selected === 0, children: "\u7F16\u8F91\u4E0A\u4E00\u6B65" }), SP_JSX.jsx(Action, { onClick: () => setSelected(selected + 1), disabled: selected === draft.steps.length - 1, children: "\u7F16\u8F91\u4E0B\u4E00\u6B65" }), error && SP_JSX.jsx(Row, { children: SP_JSX.jsx("div", { style: { color: "#ffaaaa" }, children: error }) }), SP_JSX.jsx(Action, { onClick: save, disabled: busy || !draft.name.trim(), children: "\u4FDD\u5B58\u6574\u4E2A\u5B8F" }), SP_JSX.jsx(Action, { onClick: () => setStepOpen(false), children: "\u8FD4\u56DE\u65F6\u95F4\u7EBF" })] }), SP_JSX.jsxs(DFL.PanelSection, { title: "\u6B65\u9AA4\u64CD\u4F5C", children: [SP_JSX.jsx(Action, { onClick: () => update({ delay: Math.max(0, current.delay - 10) }), children: "\u5EF6\u65F6 \u221210 ms" }), SP_JSX.jsx(Action, { onClick: () => update({ delay: Math.min(600000, current.delay + 10) }), children: "\u5EF6\u65F6 +10 ms" }), SP_JSX.jsx(Action, { onClick: () => swap(selected - 1), disabled: selected === 0, children: "\u5411\u524D\u79FB\u52A8\u4E00\u6B65" }), SP_JSX.jsx(Action, { onClick: () => swap(selected + 1), disabled: selected === draft.steps.length - 1, children: "\u5411\u540E\u79FB\u52A8\u4E00\u6B65" }), SP_JSX.jsx(Action, { onClick: () => insert("before", blank()), disabled: draft.steps.length >= 6000, children: "\u5728\u524D\u9762\u63D2\u5165\u52A8\u4F5C" }), SP_JSX.jsx(Action, { onClick: () => insert("after", { ...current }), disabled: draft.steps.length >= 6000, children: "\u590D\u5236\u6B65\u9AA4" }), SP_JSX.jsx(Action, { onClick: remove, children: "\u5220\u9664\u6B65\u9AA4" })] })] });
+        return SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(Back, { onClick: () => setStepOpen(false), label: "\u8FD4\u56DE\u65F6\u95F4\u7EBF" }), SP_JSX.jsxs(DFL.PanelSection, { title: `步骤 ${selected + 1} / ${draft.steps.length}`, children: [SP_JSX.jsx(MenuLink, { title: "\u52A8\u4F5C", subtitle: EDITOR_ACTIONS.find(a => a.value === current.action)?.label, disabled: busy, onClick: () => { setError(""); setPicker("action"); } }), current.action !== "wait" && SP_JSX.jsx(MenuLink, { title: "\u6309\u952E", subtitle: btnLabel(current.button), disabled: busy, onClick: () => { setError(""); setPicker("button"); } }), SP_JSX.jsx(NumberEntry, { label: "\u4E0E\u4E0A\u4E00\u6B65\u7684\u95F4\u9694\uFF08\u6BEB\u79D2\uFF09", value: current.delay, set: n => update({ delay: n }), max: 600000 }), current.action === "tap" && SP_JSX.jsx(NumberEntry, { label: "\u6309\u4F4F\u65F6\u95F4\uFF08\u6BEB\u79D2\uFF09", value: current.hold ?? 80, set: n => update({ hold: n }), min: 1, max: 600000 }, selected), SP_JSX.jsx(Action, { onClick: () => update({ delay: Math.max(0, current.delay - 100) }), children: "\u95F4\u9694 \u2212100 ms" }), SP_JSX.jsx(Action, { onClick: () => update({ delay: Math.min(600000, current.delay + 100) }), children: "\u95F4\u9694 +100 ms" }), SP_JSX.jsx(Action, { onClick: () => setSelected(selected - 1), disabled: selected === 0, children: "\u7F16\u8F91\u4E0A\u4E00\u6B65" }), SP_JSX.jsx(Action, { onClick: () => setSelected(selected + 1), disabled: selected === draft.steps.length - 1, children: "\u7F16\u8F91\u4E0B\u4E00\u6B65" }), error && SP_JSX.jsx(Row, { children: SP_JSX.jsx("div", { style: { color: "#ffaaaa" }, children: error }) }), SP_JSX.jsx(Action, { onClick: save, disabled: busy || !draft.name.trim(), children: "\u4FDD\u5B58\u6574\u4E2A\u5B8F" }), SP_JSX.jsx(Action, { onClick: () => setStepOpen(false), children: "\u8FD4\u56DE\u65F6\u95F4\u7EBF" })] }), SP_JSX.jsxs(DFL.PanelSection, { title: "\u6B65\u9AA4\u64CD\u4F5C", children: [SP_JSX.jsx(Action, { onClick: () => update({ delay: Math.max(0, current.delay - 10) }), children: "\u5EF6\u65F6 \u221210 ms" }), SP_JSX.jsx(Action, { onClick: () => update({ delay: Math.min(600000, current.delay + 10) }), children: "\u5EF6\u65F6 +10 ms" }), SP_JSX.jsx(Action, { onClick: () => swap(selected - 1), disabled: selected === 0, children: "\u5411\u524D\u79FB\u52A8\u4E00\u6B65" }), SP_JSX.jsx(Action, { onClick: () => swap(selected + 1), disabled: selected === draft.steps.length - 1, children: "\u5411\u540E\u79FB\u52A8\u4E00\u6B65" }), SP_JSX.jsx(Action, { onClick: () => insert("before", blank()), disabled: draft.steps.length >= 6000, children: "\u5728\u524D\u9762\u63D2\u5165\u52A8\u4F5C" }), SP_JSX.jsx(Action, { onClick: () => insert("after", { ...current }), disabled: draft.steps.length >= 6000, children: "\u590D\u5236\u6B65\u9AA4" }), SP_JSX.jsx(Action, { onClick: remove, children: "\u5220\u9664\u6B65\u9AA4" })] })] });
     return SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsxs(DFL.PanelSection, { title: "\u5B8F\u7F16\u8F91\u5668", children: [SP_JSX.jsx(Row, { children: SP_JSX.jsxs("div", { style: block, children: [SP_JSX.jsxs("div", { style: { fontSize: 20, fontWeight: 700 }, children: [draft.steps.length, " \u6B65 \u00B7 ", (duration(draft.steps) / 1000).toFixed(3), " s"] }), SP_JSX.jsxs("div", { style: subtle, children: [dirty || !macro.id ? "尚未保存" : "已保存", " \u00B7 \u5EF6\u65F6\u6307\u52A8\u4F5C\u524D\u7B49\u5F85\u65F6\u95F4\uFF1B\u89E6\u53D1\u4F1A\u81EA\u52A8\u6309\u4E0B\u518D\u677E\u5F00"] })] }) }), SP_JSX.jsx(Row, { children: SP_JSX.jsx(DFL.TextField, { label: "\u5B8F\u540D\u79F0", value: draft.name, onChange: e => { const name = e.currentTarget.value; setDraft(d => ({ ...d, name })); } }) }), held.size > 0 && SP_JSX.jsx(Row, { children: SP_JSX.jsxs("div", { style: { ...subtle, color: "#ffd595" }, children: ["\u672B\u5C3E\u4ECD\u6309\u4F4F\uFF1A", [...held].map(btnLabel).join("、"), "\u3002\u56DE\u653E\u7ED3\u675F\u4F1A\u81EA\u52A8\u677E\u5F00\u3002"] }) }), error && SP_JSX.jsx(Row, { children: SP_JSX.jsx("div", { style: { color: "#ffaaaa" }, children: error }) }), SP_JSX.jsx(MenuLink, { title: "\u7EDF\u4E00\u5EF6\u65F6", subtitle: "\u6279\u91CF\u8BBE\u7F6E\u6309\u4E0B\u4FDD\u6301\u548C\u677E\u5F00\u95F4\u9694", disabled: busy || !draft.steps.some(s => s.action !== "wait"), onClick: () => setTimingOpen(true) }), timingUndo && SP_JSX.jsx(Action, { onClick: () => { setSteps(timingUndo); setTimingUndo(null); setSelected(0); }, children: "\u64A4\u9500\u7EDF\u4E00\u5EF6\u65F6\uFF08\u6062\u590D\u5E94\u7528\u524D\u65F6\u95F4\u7EBF\uFF09" }), SP_JSX.jsx(Action, { onClick: save, disabled: busy || !draft.name.trim() || draft.steps.length > 6000, children: "\u4FDD\u5B58\u5E76\u8FD4\u56DE" }), SP_JSX.jsx(Action, { onClick: () => dirty ? setDiscard(true) : onBack(), disabled: busy, children: "\u8FD4\u56DE" }), discard && SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(Action, { onClick: onBack, children: "\u653E\u5F03\u672A\u4FDD\u5B58\u7684\u4FEE\u6539" }), SP_JSX.jsx(Action, { onClick: () => setDiscard(false), children: "\u7EE7\u7EED\u7F16\u8F91" })] })] }), SP_JSX.jsxs(DFL.PanelSection, { title: `动作时间线 · ${page + 1}/${pages}`, children: [!current && SP_JSX.jsx(Row, { children: SP_JSX.jsx("div", { style: subtle, children: "\u7A7A\u5B8F\u3002\u53EF\u4EE5\u63D2\u5165\u4E00\u4E2A\u6309\u952E\u6216\u7B49\u5F85\u52A8\u4F5C\u3002" }) }), draft.steps.slice(page * pageSize, (page + 1) * pageSize).map((s, i) => {
                         const idx = page * pageSize + i;
                         return SP_JSX.jsx(Row, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", onClick: () => { setSelected(idx); setStepOpen(true); }, children: SP_JSX.jsxs("div", { style: { display: "flex", alignItems: "center", gap: 8, textAlign: "left", width: "100%", color: idx === selected ? "#a0d9ff" : "white" }, children: [SP_JSX.jsxs("div", { style: { width: 28, fontSize: 12 }, children: [idx === selected ? "▶ " : "", idx + 1] }), SP_JSX.jsx("div", { style: { flex: 1, fontWeight: 600 }, children: stepsLabel(s) }), SP_JSX.jsxs("div", { style: { fontVariantNumeric: "tabular-nums", fontSize: 12 }, children: [s.delay, " ms"] })] }) }) }, idx);
-                    }), pages > 1 && SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(Action, { onClick: () => setSelected(Math.max(0, (page - 1) * pageSize)), disabled: page === 0, children: "\u4E0A\u4E00\u9875" }), SP_JSX.jsx(Action, { onClick: () => setSelected(Math.min(draft.steps.length - 1, (page + 1) * pageSize)), disabled: page + 1 >= pages, children: "\u4E0B\u4E00\u9875" }), SP_JSX.jsx(Row, { children: SP_JSX.jsx(DFL.DropdownItem, { label: "\u8DF3\u5230\u6B65\u9AA4", selectedOption: selected, rgOptions: draft.steps.map((s, i) => option(i, `${i + 1}. ${stepsLabel(s)} · ${s.delay} ms`)), onChange: x => { setSelected(x.data); setStepOpen(true); } }) })] })] }), SP_JSX.jsxs(DFL.PanelSection, { title: "\u6DFB\u52A0\u52A8\u4F5C", children: [SP_JSX.jsx(Action, { onClick: () => { const next = [...draft.steps, blank()]; setSteps(next); setSelected(next.length - 1); setStepOpen(true); }, disabled: draft.steps.length >= 6000, children: "\uFF0B \u6DFB\u52A0\u6309\u952E" }), SP_JSX.jsx(Action, { onClick: () => { const next = [...draft.steps, { button: "A", action: "wait", delay: 1000 }]; setSteps(next); setSelected(next.length - 1); setStepOpen(true); }, disabled: draft.steps.length >= 6000, children: "\uFF0B \u6DFB\u52A0\u7B49\u5F85" })] })] });
+                    }), pages > 1 && SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(Action, { onClick: () => setSelected(Math.max(0, (page - 1) * pageSize)), disabled: page === 0, children: "\u4E0A\u4E00\u9875" }), SP_JSX.jsx(Action, { onClick: () => setSelected(Math.min(draft.steps.length - 1, (page + 1) * pageSize)), disabled: page + 1 >= pages, children: "\u4E0B\u4E00\u9875" }), SP_JSX.jsx(NumberEntry, { label: "\u8DF3\u5230\u6B65\u9AA4", value: selected + 1, min: 1, max: draft.steps.length, set: n => setSelected(n - 1) }), SP_JSX.jsxs(Action, { onClick: () => setStepOpen(true), children: ["\u7F16\u8F91\u7B2C ", selected + 1, " \u6B65"] })] })] }), SP_JSX.jsxs(DFL.PanelSection, { title: "\u6DFB\u52A0\u52A8\u4F5C", children: [SP_JSX.jsx(Action, { onClick: () => { const next = [...draft.steps, blank()]; setSteps(next); setSelected(next.length - 1); setStepOpen(true); setPicker("button"); }, disabled: draft.steps.length >= 6000, children: "\uFF0B \u6DFB\u52A0\u6309\u952E" }), SP_JSX.jsx(Action, { onClick: () => { const next = [...draft.steps, { button: "A", action: "wait", delay: 1000 }]; setSteps(next); setSelected(next.length - 1); setStepOpen(true); }, disabled: draft.steps.length >= 6000, children: "\uFF0B \u6DFB\u52A0\u7B49\u5F85" })] })] });
 }
 const UI_BUTTONS = { 1: "A", 2: "B", 3: "X", 4: "Y", 5: "L1", 6: "R1", 7: "L2", 8: "R2", 9: "Up", 10: "Down", 11: "Left", 12: "Right", 13: "View", 14: "Menu", 15: "L3", 16: "R3" };
 function Content() {
