@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.3.1 — Rear-key binding and timing improvements
+
+- Choose a macro on a dedicated selection page; save from the individual rear-key page and keep the menu open after arming. Show saved/armed/failed state and last detected rear key.
+- Per-key once, toggle-repeat, and hold-repeat modes, with release cancellation and no overlapping playback.
+- Clear post-record delay editing entry, direct timing adjustments, previous/next step and save from the step page.
+- 47 automated tests, including Legion Y2 hold, trigger modes, and failed activation persistence; physical-device verification pending.
+
 ## v0.3.0 — Organized interface and in-plugin updates
 
 - Four-entry home; separate record, macro library, macro detail, playback, rear-key settings, diagnostics and update pages.

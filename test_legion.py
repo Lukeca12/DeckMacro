@@ -76,4 +76,16 @@ class LegionTests(unittest.TestCase):
         wait_until(lambda:len(pad.events)==2)
         self.assertEqual(pad.events[0][:2],("A",True))
         self.e.stop()
+    def test_y2_hold_stop(self):
+        m=self.e.save({"name":"test","steps":[{"button":"A","action":"tap","delay":0,"hold":100}]})
+        with patch("main.open_legion",return_value=self.open_pipe()):
+            self.e.arm_back({"Y2":{"macroId":m["id"],"mode":"hold","repeats":0,"gap":0}})
+        pad=self.e.pad
+        os.write(self.write,report("Y2"))
+        wait_until(lambda:"A" in pad.held)
+        os.write(self.write,report())
+        wait_until(lambda:self.e.mode=="armed")
+        self.assertFalse(pad.held)
+        self.assertEqual(self.e.status()["backLastKey"],"Y2")
+
 if __name__=="__main__":unittest.main()

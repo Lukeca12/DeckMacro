@@ -6,16 +6,19 @@ import { VERSION, LATEST_URL, UpdateInfo, canInstallUpdate, requestUpdate } from
 type Step = { button: string; action: "down" | "up" | "wait" | "tap"; delay: number; hold?: number };
 type Macro = { id?: string; name: string; steps: Step[] };
 type BackKey = "L4" | "L5" | "R4" | "R5" | "Y1" | "Y2";
-type BackBinding = { macroId: string; repeats: number; gap: number };
+type TriggerMode = "once" | "toggle" | "hold";
+type BackBinding = { macroId: string; repeats: number; gap: number; mode?: TriggerMode };
+const MODES: Record<TriggerMode,string> = {once:"按一下 · 执行一次",toggle:"按一下 · 循环，再按停止",hold:"按住 · 循环，松开停止"};
+const modeOf = (b:BackBinding):TriggerMode => b.mode??(b.repeats===0?"toggle":"once");
 type BackBindings = Partial<Record<BackKey,BackBinding>>;
 const DECK_KEYS: BackKey[] = ["L4","L5","R4","R5"];
 const LEGION_KEYS: BackKey[] = ["Y1","Y2"];
-const blankBinding = ():BackBinding => ({macroId:"",repeats:1,gap:250});
+const blankBinding = ():BackBinding => ({macroId:"",repeats:1,gap:250,mode:"once"});
 type State = {
   mode: "idle" | "countdown" | "recording" | "armed" | "playing";
   error: string; recordedId: string | null; countdown: number; recordCount: number; recordSteps: Step[]; recordHeld: string[]; recordElapsed: number;
   progress: number; source: string; armedTrigger: string;
-  backArmed: boolean; backPlaying: string; backBindings: BackBindings;
+  backArmed: boolean; backPlaying: string; backLastKey?: string; backBindings: BackBindings;
   catalogRevision: string; macros: (Macro & { id: string })[];
 };
 type Device = { id: string; name: string; available?: boolean };
@@ -123,9 +126,15 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
     <PanelSection title={`步骤 ${selected+1} / ${draft.steps.length}`}>
       <Row><DropdownItem label="动作" selectedOption={current.action} rgOptions={[option("tap","触发（按下再松开）"),option("down","按下"),option("up","松开"),option("wait","仅等待")]} onChange={x=>update({action:x.data,...(x.data==="tap"?{hold:current.hold??80}:{})})}/></Row>
       {current.action!=="wait"&&<Row><DropdownItem label="按键" selectedOption={current.button} rgOptions={BTN.map(b=>option(b,btnLabel(b)))} onChange={x=>update({button:x.data})}/></Row>}
-      <NumberEntry label="动作前延时（毫秒）" value={current.delay} set={n=>update({delay:n})} max={600000}/>
+      <NumberEntry label="与上一步的间隔（毫秒）" value={current.delay} set={n=>update({delay:n})} max={600000}/>
       {current.action==="tap"&&<NumberEntry key={selected} label="按住时间（毫秒）" value={current.hold??80} set={n=>update({hold:n})} min={1} max={600000}/>}
-      <Action onClick={()=>setStepOpen(false)}>完成步骤</Action>
+      <Action onClick={()=>update({delay:Math.max(0,current.delay-100)})}>间隔 −100 ms</Action>
+      <Action onClick={()=>update({delay:Math.min(600000,current.delay+100)})}>间隔 +100 ms</Action>
+      <Action onClick={()=>setSelected(selected-1)} disabled={selected===0}>编辑上一步</Action>
+      <Action onClick={()=>setSelected(selected+1)} disabled={selected===draft.steps.length-1}>编辑下一步</Action>
+      {error&&<Row><div style={{color:"#ffaaaa"}}>{error}</div></Row>}
+      <Action onClick={save} disabled={busy||!draft.name.trim()}>保存整个宏</Action>
+      <Action onClick={()=>setStepOpen(false)}>返回时间线</Action>
     </PanelSection>
     <PanelSection title="步骤操作">
       <Action onClick={()=>update({delay:Math.max(0,current.delay-10)})}>延时 −10 ms</Action>
@@ -171,7 +180,7 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
 }
 
 const UI_BUTTONS:Record<number,string> = {1:"A",2:"B",3:"X",4:"Y",5:"L1",6:"R1",7:"L2",8:"R2",9:"Up",10:"Down",11:"Left",12:"Right",13:"View",14:"Menu",15:"L3",16:"R3"};
-type Screen = "home" | "record" | "macros" | "macro" | "play" | "back" | "binding" | "settings" | "diagnostics" | "update";
+type Screen = "home" | "record" | "macros" | "macro" | "play" | "back" | "binding" | "pickMacro" | "settings" | "diagnostics" | "update";
 function Content(){
   const [screen,setScreen]=useState<Screen>("home");
   const [settingsParent,setSettingsParent]=useState<Screen>("home");
@@ -186,6 +195,8 @@ function Content(){
   const [trigger,setTrigger]=useState("L1+R1");
   const [bindings,setBindings]=useState<BackBindings>({});
   const [bindingKey,setBindingKey]=useState<BackKey>("L4");
+  const [pickPage,setPickPage]=useState(0);
+  const [bindingNotice,setBindingNotice]=useState("");
   const bindingsLoaded=useRef(false);
   const [repeats,setRepeats]=useState(1);
   const [gap,setGap]=useState(250);
@@ -271,7 +282,7 @@ function Content(){
   const macro=status?.macros.find(m=>m.id===selected);
   const isLegion=devices.some(d=>d.id==="native-legion"?d.available:/legion go s/i.test(d.name)) || diagnostics?.native.startsWith("Legion Go S") || device==="native-legion";
   const BACK_KEYS=isLegion?LEGION_KEYS:DECK_KEYS;
-  const chosenBindingKey=BACK_KEYS.includes(bindingKey)?bindingKey:BACK_KEYS[0];
+  const chosenBindingKey=bindingKey;
   const binding=bindings[chosenBindingKey]??blankBinding();
   const boundCount=BACK_KEYS.filter(k=>bindings[k]?.macroId).length;
   const cleanBindings=Object.fromEntries([...DECK_KEYS,...LEGION_KEYS].filter(k=>bindings[k]?.macroId).map(k=>[k,bindings[k]])) as BackBindings;
@@ -281,6 +292,22 @@ function Content(){
     if(!next.macroId)delete out[key];else out[key]=next;
     return out;
   });
+  async function saveBinding(enable=false){
+    setBusy(true);setError("");setBindingNotice("");
+    try{
+      const r=await saveBackCall(cleanBindings);
+      if(!r.ok||!r.data)throw new Error(r.error||"保存绑定失败");
+      setBindings(r.data);
+      setBindingNotice("绑定已保存");
+      if(enable){
+        const a=await armBackCall(r.data);
+        if(!a.ok)throw new Error("绑定已保存，但启用失败："+(a.error||"未知错误"));
+        setBindingNotice("背键已启用 · 可返回游戏测试");
+      }
+      await refresh();
+    }catch(e){setError(String(e));await refresh();}
+    finally{setBusy(false);}
+  }
   const savedBoundCount=BACK_KEYS.filter(k=>status?.backBindings?.[k]?.macroId).length;
   const bindingsDirty=BACK_KEYS.some(k=>JSON.stringify(bindings[k]??null)!==JSON.stringify(status?.backBindings?.[k]??null));
   async function checkUpdate(){
@@ -367,7 +394,7 @@ function Content(){
           </div>
         </Focusable></Row>:<>
           {recSteps.slice().reverse().map((s,i)=><Row key={count-i}><div style={{...block,display:"flex",justifyContent:"space-between",width:"100%"}}><span>{count-i}. {stepsLabel(s)}</span><span>{s.delay} ms</span></div></Row>)}
-          {saved&&<Action onClick={()=>{setRecordView(false);setSelected(saved.id);go("macro");setEditor(saved);}}>查看 / 编辑录制结果</Action>}
+          {saved&&<Action onClick={()=>{setRecordView(false);setSelected(saved.id);go("macro");setEditor(saved);}}>编辑录制结果 / 修改延时</Action>}
           <Action onClick={()=>{setRecordView(false);go("macros");}}>返回宏列表</Action>
         </>}
       </PanelSection>
@@ -386,6 +413,7 @@ function Content(){
         <div style={subtle}>{isLegion?"Legion Go S":"手柄宏控制器"}{!idle&&status?.source?` · ${status.source}`:""}</div>
         {active==="playing"&&<div style={subtle}>当前步骤 {status?.progress}</div>}
         {active==="armed"&&<div style={subtle}>{status?.backArmed?"背键已启用":status?.armedTrigger}</div>}
+        {status?.backArmed&&<div style={subtle}>最近识别背键：{status.backLastKey||"等待输入"}{status.backPlaying?" · 正在运行 "+status.backPlaying:""}</div>}
       </div>
       <span style={{fontSize:11,color:idle?"#b6c4d1":"#6fe2bc"}}>{idle?"就绪":"运行中"}</span>
     </div></Row>
@@ -431,7 +459,7 @@ function Content(){
         {macro.steps.slice(0,3).map((s,i)=><div key={i} style={{display:"flex",justifyContent:"space-between",fontSize:12,marginTop:5}}><span>{stepsLabel(s)}</span><span>{s.delay} ms</span></div>)}
         {macro.steps.length>3&&<div style={subtle}>还有 {macro.steps.length-3} 步</div>}
       </div></Row>
-      <MenuLink title="编辑宏" subtitle="按键、动作和延时" disabled={!idle||busy} onClick={()=>setEditor(macro)}/>
+      <MenuLink title="编辑按键与延时" subtitle="逐步修改动作、按住时间与间隔" disabled={!idle||busy} onClick={()=>setEditor(macro)}/>
       <MenuLink title="运行与触发" subtitle="直接回放、组合键、循环" disabled={!macro.steps.length} onClick={()=>go("play")}/>
       <Action disabled={!idle||busy} onClick={()=>setEditor({name:macro.name+" 副本",steps:macro.steps})}>复制宏</Action>
       <Action disabled={!idle||busy} onClick={()=>setConfirmDelete(true)}>删除宏</Action>
@@ -456,26 +484,44 @@ function Content(){
     <PanelSection title={isLegion?"Legion Go S 背键":"Steam Deck 背键"}>
       {BACK_KEYS.map(k=>{
         const b=bindings[k],m=allMacros.find(x=>x.id===b?.macroId);
-        return <MenuLink key={k} title={k} subtitle={m?`${m.name} · ${b?.repeats===0?"无限":b?.repeats+" 次"}`:"未绑定"} disabled={!idle||busy||!status} onClick={()=>{setBindingKey(k);go("binding");}}/>;
+        return <MenuLink key={k} title={k} subtitle={m?`${m.name} · ${b?MODES[modeOf(b)]:""}`:"未绑定"} disabled={!idle||busy||!status} onClick={()=>{setBindingKey(k);setBindingNotice("");go("binding");}}/>;
       })}
       {bindingsDirty&&<Row><div style={{...subtle,color:"#ffd595"}}>有未保存的绑定修改</div></Row>}
-      <Action disabled={!idle||busy||!status||!bindingsDirty} onClick={()=>void run(()=>saveBackCall(cleanBindings))}>保存绑定</Action>
-      <Action disabled={!idle||busy||boundCount===0} onClick={()=>void run(()=>armBackCall(cleanBindings),true)}>保存并启用背键</Action>
-      <Row><div style={subtle}>再次按同一背键停止；按另一背键切换。L3 + R3 解除。重启后需重新启用。</div></Row>
+      <Action disabled={!idle||busy||!status||!bindingsDirty} onClick={()=>void saveBinding()}>保存绑定</Action>
+      <Action disabled={!idle||busy||boundCount===0} onClick={()=>void saveBinding(true)}>保存并启用背键</Action>
+      {bindingNotice&&<Row><div style={{color:"#6fe2bc"}}>{bindingNotice}</div></Row>}
+      <Row><div style={subtle}>启用后自行返回游戏。L3 + R3 停止全部。重启后需重新启用。</div></Row>
     </PanelSection>
   </>;
   if(screen==="binding")return <>
     {header("back","背键绑定")}{(!idle||message)&&banner}
     <PanelSection title={`配置 ${chosenBindingKey}`}>
-      <Row><DropdownItem label="关联宏" selectedOption={binding.macroId} disabled={!idle||busy}
-        rgOptions={[option("","不绑定"),...allMacros.filter(m=>m.steps.length>0).map(m=>option(m.id,m.name))]} onChange={v=>changeBinding(chosenBindingKey,{macroId:v.data})}/></Row>
+      <MenuLink title="关联宏" subtitle={allMacros.find(m=>m.id===binding.macroId)?.name??"未绑定 · 点击选择"} disabled={!idle||busy} onClick={()=>{setPickPage(0);go("pickMacro");}}/>
       {binding.macroId&&<>
-        <NumberEntry label="循环次数（0 = 无限）" value={binding.repeats} set={n=>changeBinding(chosenBindingKey,{repeats:n})} max={100} disabled={!idle}/>
-        <NumberEntry label="循环间隔（毫秒）" value={binding.gap} set={n=>changeBinding(chosenBindingKey,{gap:n})} max={60000} disabled={!idle}/>
+        <Row><div style={{fontSize:15,fontWeight:600}}>触发方式</div></Row>
+        {(Object.keys(MODES) as TriggerMode[]).map(mode=><Action key={mode} disabled={!idle||busy} onClick={()=>changeBinding(chosenBindingKey,{mode,repeats:mode==="once"?1:0})}>{modeOf(binding)===mode?"✓ ":""}{MODES[mode]}</Action>)}
+        {modeOf(binding)!=="once"&&<NumberEntry label="每轮循环间隔（毫秒）" value={binding.gap} set={n=>changeBinding(chosenBindingKey,{gap:n})} max={60000} disabled={!idle||busy}/>}
       </>}
-      <Action onClick={()=>go("back")}>完成配置</Action>
+      {bindingNotice&&<Row><div style={{color:"#6fe2bc"}}>{bindingNotice}</div></Row>}
+      <Action disabled={!idle||busy||!status} onClick={()=>void saveBinding()}>保存绑定</Action>
+      <Action disabled={!idle||busy||!binding.macroId} onClick={()=>void saveBinding(true)}>保存并启用背键</Action>
+      <Action onClick={()=>go("back")}>返回背键列表</Action>
     </PanelSection>
   </>;
+  if(screen==="pickMacro"){
+    const available=allMacros.filter(m=>m.steps.length>0);
+    const pages=Math.max(1,Math.ceil(available.length/8));
+    const p=Math.min(pickPage,pages-1);
+    return <>
+      {header("binding","配置背键")}
+      <PanelSection title={`选择 ${chosenBindingKey} 的宏`}>
+        <Action onClick={()=>{changeBinding(chosenBindingKey,{macroId:""});setBindingNotice("");go("binding");}}>不绑定</Action>
+        {available.slice(p*8,(p+1)*8).map(m=><MenuLink key={m.id} title={(binding.macroId===m.id?"✓ ":"")+m.name} subtitle={`${m.steps.length} 步 · ${(duration(m.steps)/1000).toFixed(2)} s`} onClick={()=>{changeBinding(chosenBindingKey,{macroId:m.id});setBindingNotice("");go("binding");}}/>)}
+        {!available.length&&<Row><div style={subtle}>请先录制或创建一个非空宏。</div></Row>}
+        {pages>1&&<><Action disabled={p===0} onClick={()=>setPickPage(p-1)}>上一页</Action><Action disabled={p+1>=pages} onClick={()=>setPickPage(p+1)}>下一页</Action></>}
+      </PanelSection>
+    </>;
+  }
   if(screen==="settings")return <>
     {header(settingsParent,settingsParent==="record"?"录制宏":"首页")}{(!idle||message)&&banner}
     <PanelSection title="输入与录制">

@@ -1,7 +1,7 @@
 import unittest
 from main import parse_release, VERSION, RELEASE_BASE
 
-def release(tag="v0.3.1", digest="sha256:"+"a"*64):
+def release(tag="v0.3.2", digest="sha256:"+"a"*64):
     return {"tag_name":tag,"draft":False,"prerelease":False,"assets":[
         {"name":"DeckMacro.zip","browser_download_url":RELEASE_BASE+tag+"/DeckMacro.zip","digest":digest}
     ]}
@@ -11,7 +11,7 @@ class UpdateTests(unittest.TestCase):
         info=parse_release(release())
         self.assertTrue(info["available"])
         self.assertEqual(info["sha256"],"a"*64)
-        self.assertIn("v0.3.1",info["url"])
+        self.assertIn("v0.3.2",info["url"])
     def test_no_downgrade(self):
         for tag in ("v"+VERSION,"v0.2.9"):
             self.assertFalse(parse_release(release(tag))["available"])
@@ -27,5 +27,5 @@ class UpdateTests(unittest.TestCase):
         d=release();d["prerelease"]=True
         with self.assertRaises(ValueError):parse_release(d)
     def test_reject_bad_tags(self):
-        for tag in ("v0.3.1-beta","v../bad","0.3.1"):
+        for tag in ("v0.3.2-beta","v../bad","0.3.1"):
             with self.assertRaises(ValueError):parse_release(release(tag))

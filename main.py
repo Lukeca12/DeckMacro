@@ -25,7 +25,7 @@ except ImportError:
 
 RELEASE_API = "https://api.github.com/repos/Lukeca12/DeckMacro/releases/latest"
 RELEASE_BASE = "https://github.com/Lukeca12/DeckMacro/releases/download/"
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 def version_tuple(value):
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", value):
@@ -440,6 +440,7 @@ class Engine:
         self.rec_final_count = 0
         self.back_held = set()
         self.back_playing = ""
+        self.back_last_key = ""
         self.pending_back = None
         self.bindings_path = self.path.with_name("back_bindings.json")
         self.bindings = {}
@@ -520,7 +521,14 @@ class Engine:
                     continue
                 raise ValueError(key + " 绑定的宏不存在")
             repeats, gap = self._options(item.get("repeats", 1), item.get("gap", 250))
+            mode = item.get("mode")
+            if mode is not None:
+                if mode not in ("once", "toggle", "hold"):
+                    raise ValueError("背键触发方式无效")
+                repeats = 1 if mode == "once" else 0
             output[key] = {"macroId": macro_id, "repeats": repeats, "gap": gap}
+            if mode is not None:
+                output[key]["mode"] = mode
         return output
 
     def save_bindings(self, bindings):
@@ -538,6 +546,7 @@ class Engine:
                 os.fsync(f.fileno())
             os.replace(tmp, self.bindings_path)
             self.bindings = result
+            self.error = ""
             return copy.deepcopy(result)
 
     def arm_back(self, bindings=None):
@@ -549,11 +558,15 @@ class Engine:
             if bindings is not None:
                 self.save_bindings(bindings)
             config = {}
+            is_legion = bool(legion_paths()) or any(k in self.bindings for k in ("Y1", "Y2"))
+            active_keys = ("Y1", "Y2") if is_legion else ("L4", "L5", "R4", "R5")
             for key, binding in self.bindings.items():
-                config[key] = (self._get(binding["macroId"]), binding["repeats"], binding["gap"])
+                if key not in active_keys:
+                    continue
+                config[key] = (self._get(binding["macroId"]), binding["repeats"], binding["gap"],
+                               binding.get("mode", "toggle" if binding["repeats"] == 0 else "once"))
             if not config:
                 raise ValueError("请至少绑定一个非空宏")
-            is_legion = bool(legion_paths()) or any(k in config for k in ("Y1", "Y2"))
             if is_legion:
                 config = {k:v for k,v in config.items() if k in ("Y1", "Y2")}
                 if not config:
@@ -576,6 +589,7 @@ class Engine:
             session = object()
             self.back_session = session
             self.back_cfg = config
+            self.back_last_key = ""
             self.back_held = set(initial) & (set(BACK_KEYS) | STOP)
             self.source = None
             self.source_name = label + " 原生背键 (" + path.rsplit("/", 1)[-1] + ")"
@@ -621,19 +635,34 @@ class Engine:
                 return
             pressed = held - self.back_held
             self.back_held = set(held)
+            seen = next((k for k in BACK_KEYS if k in pressed), None)
+            if seen:
+                self.back_last_key = seen
             if pressed and STOP.issubset(held):
                 self.stop()
                 return
+            # A hold trigger must stop even if a release and another press arrive together.
+            if self.pending_back and self.pending_back[4] == "hold" and self.pending_back[3] not in held:
+                self.pending_back = None
+            if self.back_playing and self.back_cfg[self.back_playing][3] == "hold" and self.back_playing not in held:
+                self.cancel.set()
             # Deterministic priority for keys pressed in a single report.
             key = next((k for k in BACK_KEYS if k in pressed and k in self.back_cfg), None)
             if not key:
                 return
-            macro, repeats, gap = self.back_cfg[key]
+            macro, repeats, gap, trigger_mode = self.back_cfg[key]
             if self.mode == "armed":
                 self._start_play(macro, repeats, gap, back_key=key)
+            elif self.pending_back and key == self.pending_back[3] and trigger_mode == "toggle":
+                self.pending_back = None
+            elif key == self.back_playing and not self.cancel.is_set():
+                # Single-shot ignores extra presses; toggle stops on the next edge.
+                if trigger_mode == "toggle":
+                    self.pending_back = None
+                    self.cancel.set()
             else:
-                # Same key toggles off; another key switches after releasing the old macro's keys.
-                self.pending_back = None if key == self.back_playing else (macro, repeats, gap, key)
+                # Switch only after the old macro has released its virtual buttons.
+                self.pending_back = (macro, repeats, gap, key, trigger_mode)
                 self.cancel.set()
 
     def _get(self, ident):
@@ -926,9 +955,10 @@ class Engine:
                     self.mode = "armed"
                     pending, self.pending_back = self.pending_back, None
                     if pending and self.back_session is not None:
-                        macro, repeats, gap, key = pending
+                        macro, repeats, gap, key, trigger_mode = pending
                         self.worker = None
-                        self._start_play(macro, repeats, gap, back_key=key)
+                        if trigger_mode != "hold" or key in self.back_held:
+                            self._start_play(macro, repeats, gap, back_key=key)
                 else:
                     self.mode = "idle"
                     self.source = None
@@ -1085,6 +1115,7 @@ class Engine:
                     "armedTrigger": self.arm_cfg[1] if self.arm_cfg else "",
                     "backArmed": self.back_session is not None,
                     "backPlaying": self.back_playing,
+                    "backLastKey": self.back_last_key,
                     "backBindings": copy.deepcopy(self.bindings),
                     "catalogRevision": self.catalog_revision,
                     "macros": None if revision == self.catalog_revision else copy.deepcopy(self.macros)}

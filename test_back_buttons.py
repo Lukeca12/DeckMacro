@@ -116,6 +116,81 @@ class BackTests(unittest.TestCase):
         self.assertFalse(pad.held)
         self.assertFalse(self.e.status()["backArmed"])
 
+    def test_single_shot_explicit_mode(self):
+        self.bindings["L4"].update(mode="once", repeats=0)
+        pad=self.arm()
+        self.send("L4")
+        wait_until(lambda:"A" in pad.held)
+        self.send()
+        wait_until(lambda:not self.e.back_held)
+        self.send("L4")
+        wait_until(lambda:self.e.mode=="armed")
+        self.assertEqual([(b,d) for b,d,_ in pad.events],[("A",True),("A",False)])
+        self.assertEqual(self.e.status()["backLastKey"],"L4")
+        self.assertEqual(self.e.bindings["L4"]["repeats"],1)
+
+    def test_explicit_toggle_runs_until_second_press(self):
+        self.bindings["L4"].update(mode="toggle", repeats=1)
+        pad=self.arm()
+        self.send("L4")
+        wait_until(lambda:len(pad.events)>=4)
+        self.send()
+        wait_until(lambda:not self.e.back_held)
+        self.assertEqual(self.e.mode,"playing")
+        self.send("L4")
+        wait_until(lambda:self.e.mode=="armed")
+        self.assertFalse(pad.held)
+
+    def test_hold_repeats_and_releases_on_up(self):
+        self.bindings["L4"].update(mode="hold")
+        pad=self.arm()
+        self.send("L4")
+        wait_until(lambda:len(pad.events)>=3)
+        self.send()
+        wait_until(lambda:self.e.mode=="armed")
+        self.assertFalse(pad.held)
+        count=len(pad.events)
+        time.sleep(.07)
+        self.assertEqual(len(pad.events),count)
+        self.send("L4")
+        wait_until(lambda:len(pad.events)>count)
+        self.send()
+        wait_until(lambda:self.e.mode=="armed")
+
+    def test_pending_hold_release_does_not_restart(self):
+        self.bindings["R4"].update(mode="hold")
+        pad=self.arm()
+        self.send("L4")
+        wait_until(lambda:"A" in pad.held)
+        # Lock prevents the playback finalizer from starting the queued key.
+        with self.e.lock:
+            self.e.back_report({"R4"},self.e.back_session)
+            self.e.back_report(set(),self.e.back_session)
+        wait_until(lambda:self.e.mode=="armed")
+        self.assertFalse(any(b=="X" for b,_,_ in pad.events))
+        self.assertFalse(pad.held)
+
+    def test_modes_saved_and_bad_mode_rejected(self):
+        self.bindings["L4"].update(mode="hold")
+        saved=self.e.save_bindings(self.bindings)
+        new=Engine(self.path,TrackingPad,start_monitor=False)
+        self.assertEqual(new.bindings,saved)
+        self.assertEqual(saved["L4"]["mode"],"hold")
+        self.assertEqual(saved["L4"]["repeats"],0)
+        new.close()
+        self.bindings["L4"]["mode"]="invalid"
+        with self.assertRaises(ValueError):
+            self.e.save_bindings(self.bindings)
+
+    def test_failed_activation_preserves_binding(self):
+        self.bindings["L4"].update(mode="hold")
+        with patch("main.open_native_deck",side_effect=ValueError("missing input")):
+            with self.assertRaises(ValueError):
+                self.e.arm_back(self.bindings)
+        self.assertEqual(self.e.mode,"idle")
+        self.assertEqual(self.e.bindings["L4"]["mode"],"hold")
+        self.assertTrue(self.e.bindings_path.exists())
+
     def test_configuration_survives_restart(self):
         self.e.save_bindings(self.bindings)
         new=Engine(self.path,TrackingPad,start_monitor=False)
