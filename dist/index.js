@@ -23,7 +23,7 @@ const definePlugin = (fn) => {
     };
 };
 
-const VERSION = "0.3.1";
+const VERSION = "0.3.2";
 const LATEST_URL = "https://github.com/Lukeca12/DeckMacro/releases/latest/download/DeckMacro.zip";
 function canInstallUpdate() {
     return typeof DeckyBackend !== "undefined" && typeof DeckyBackend?.call === "function";
@@ -37,6 +37,44 @@ async function requestUpdate(info) {
         throw new Error("当前 Decky 版本未提供插件内安装接口，请使用备用安装链接");
     // InstallType.UPDATE = 2. Decky verifies SHA-256 and prompts before installing.
     await DeckyBackend.call("utilities/install_plugin", info.url, "DeckMacro", info.latest, info.sha256, 2);
+}
+
+const MAX_STEP_MS = 600000;
+const MAX_MACRO_MS = 3600000;
+const duration = (steps) => steps.reduce((n, s) => n + s.delay + (s.action === "tap" ? (s.hold ?? 80) : 0), 0);
+function uniformTiming(steps, downMs, upMs) {
+    if (!Number.isInteger(downMs) || downMs < 1 || downMs > MAX_STEP_MS ||
+        !Number.isInteger(upMs) || upMs < 0 || upMs > MAX_STEP_MS)
+        throw new Error("按下时间须为 1–600000 ms，松开间隔须为 0–600000 ms");
+    let previous;
+    const result = steps.map(s => {
+        // Keep explicitly inserted pauses. They add to, rather than replace, the standardized interval.
+        if (s.action === "wait")
+            return { ...s };
+        // First input starts immediately; events after a down use downMs,
+        // and events after an up or complete tap use upMs.
+        const delay = previous === undefined ? 0 : previous === "down" ? downMs : upMs;
+        previous = s.action;
+        return s.action === "tap" ? { ...s, delay, hold: downMs } : { ...s, delay };
+    });
+    if (duration(result) > MAX_MACRO_MS)
+        throw new Error("统一设置后的宏时长不能超过一小时");
+    return result;
+}
+function hasOverlap(steps) {
+    const held = new Set();
+    for (const s of steps) {
+        if (s.action === "down") {
+            if (held.size > 0 && !held.has(s.button))
+                return true;
+            held.add(s.button);
+        }
+        else if (s.action === "up")
+            held.delete(s.button);
+        else if (s.action === "tap" && held.size > 0)
+            return true;
+    }
+    return false;
 }
 
 const MODES = { once: "按一下 · 执行一次", toggle: "按一下 · 循环，再按停止", hold: "按住 · 循环，松开停止" };
@@ -62,7 +100,6 @@ const BTN = ["A", "B", "X", "Y", "L1", "R1", "L2", "R2", "L3", "R3", "View", "Me
 const TRIG = ["L1+R1", "View+Menu", "L1+Y", "R1+X", "L3+Y"];
 const DISPLAY = { Up: "↑", Down: "↓", Left: "←", Right: "→", View: "View", Menu: "Menu" };
 const btnLabel = (b) => DISPLAY[b] || b;
-const duration = (s) => s.reduce((n, x) => n + x.delay + (x.action === "tap" ? (x.hold ?? 80) : 0), 0);
 const blank = () => ({ button: "A", action: "tap", delay: 100, hold: 80 });
 const stepsLabel = (s) => s.action === "wait" ? "等待" :
     `${btnLabel(s.button)} ${s.action === "tap" ? `触发 · 按住 ${s.hold ?? 80} ms` : s.action === "down" ? "按下" : "松开"}`;
@@ -92,6 +129,10 @@ function Editor({ macro, onBack, onSaved }) {
     const [draft, setDraft] = SP_REACT.useState(() => ({ ...macro, steps: macro.steps.map(s => ({ ...s })) }));
     const [selected, setSelected] = SP_REACT.useState(0);
     const [stepOpen, setStepOpen] = SP_REACT.useState(false);
+    const [timingOpen, setTimingOpen] = SP_REACT.useState(false);
+    const [downMs, setDownMs] = SP_REACT.useState(50);
+    const [upMs, setUpMs] = SP_REACT.useState(50);
+    const [timingUndo, setTimingUndo] = SP_REACT.useState(null);
     const [busy, setBusy] = SP_REACT.useState(false);
     const [discard, setDiscard] = SP_REACT.useState(false);
     const [error, setError] = SP_REACT.useState("");
@@ -100,8 +141,8 @@ function Editor({ macro, onBack, onSaved }) {
     const pageSize = 6;
     const page = Math.floor(selected / pageSize);
     const pages = Math.max(1, Math.ceil(draft.steps.length / pageSize));
-    const update = (patch) => setDraft(d => ({ ...d, steps: d.steps.map((s, i) => i === selected ? { ...s, ...patch } : s) }));
-    const setSteps = (steps) => setDraft(d => ({ ...d, steps }));
+    const update = (patch) => { setTimingUndo(null); setDraft(d => ({ ...d, steps: d.steps.map((s, i) => i === selected ? { ...s, ...patch } : s) })); };
+    const setSteps = (steps) => { setTimingUndo(null); setDraft(d => ({ ...d, steps })); };
     function insert(where, s) {
         const at = draft.steps.length === 0 ? 0 : selected + (where === "after" ? 1 : 0);
         const next = [...draft.steps];
@@ -141,6 +182,19 @@ function Editor({ macro, onBack, onSaved }) {
             setBusy(false);
         }
     }
+    let timingPreview = null;
+    let timingError = "";
+    if (timingOpen) {
+        try {
+            timingPreview = uniformTiming(draft.steps, downMs, upMs);
+        }
+        catch (e) {
+            timingError = String(e);
+        }
+    }
+    if (timingOpen)
+        return SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(Back, { onClick: () => setTimingOpen(false), label: "\u8FD4\u56DE\u5B8F\u7F16\u8F91\u5668" }), SP_JSX.jsxs(DFL.PanelSection, { title: "\u7EDF\u4E00\u5EF6\u65F6", children: [SP_JSX.jsx(Row, { children: SP_JSX.jsxs("div", { style: block, children: [SP_JSX.jsxs("div", { style: { fontWeight: 600 }, children: ["\u6309\u4E0B ", downMs, " ms \u2192 \u677E\u5F00 ", upMs, " ms \u2192 \u4E0B\u4E00\u952E"] }), SP_JSX.jsx("div", { style: subtle, children: "\u4E00\u6B21\u4FEE\u6539\u6574\u4E2A\u5B8F\u7684\u6309\u952E\u95F4\u9694\u3002\u9996\u4E2A\u6309\u952E\u7ACB\u5373\u6267\u884C\uFF0C\u624B\u52A8\u6DFB\u52A0\u7684\u7B49\u5F85\u4FDD\u7559\u3002" })] }) }), SP_JSX.jsx(NumberEntry, { label: "\u6309\u4E0B\u4FDD\u6301\uFF08\u6BEB\u79D2\uFF09", value: downMs, set: setDownMs, min: 1, max: 600000 }), SP_JSX.jsx(NumberEntry, { label: "\u677E\u5F00\u540E\u95F4\u9694\uFF08\u6BEB\u79D2\uFF09", value: upMs, set: setUpMs, max: 600000 }), SP_JSX.jsx(Row, { children: SP_JSX.jsx("div", { style: { fontWeight: 600 }, children: "\u5E38\u7528\u9884\u8BBE" }) }), [30, 50, 100, 200].map(ms => SP_JSX.jsxs(Action, { onClick: () => { setDownMs(ms); setUpMs(ms); }, children: [downMs === ms && upMs === ms ? "✓ " : "", ms, " / ", ms, " ms"] }, ms)), hasOverlap(draft.steps) && SP_JSX.jsx(Row, { children: SP_JSX.jsx("div", { style: { ...subtle, color: "#ffd595" }, children: "\u5305\u542B\u7EC4\u5408\u952E\uFF1A\u4FDD\u7559\u539F\u6309\u4E0B/\u677E\u5F00\u987A\u5E8F\uFF0C\u6309\u4E8B\u4EF6\u7EDF\u4E00\u95F4\u9694\uFF1B\u91CD\u53E0\u671F\u95F4\u5355\u952E\u7684\u5B9E\u9645\u4FDD\u6301\u65F6\u95F4\u53EF\u80FD\u66F4\u957F\u3002" }) }), timingError && SP_JSX.jsx(Row, { children: SP_JSX.jsx("div", { style: { color: "#ffaaaa" }, children: timingError }) }), timingPreview && SP_JSX.jsx(Row, { children: SP_JSX.jsxs("div", { style: block, children: [SP_JSX.jsxs("div", { style: { fontWeight: 600 }, children: ["\u603B\u65F6\u957F ", (duration(draft.steps) / 1000).toFixed(3), " s \u2192 ", (duration(timingPreview) / 1000).toFixed(3), " s"] }), SP_JSX.jsx("div", { style: subtle, children: "\u6700\u540E\u4E00\u6B21\u677E\u5F00\u540E\u7684\u5FAA\u73AF\u7B49\u5F85\u4ECD\u7531\u5FAA\u73AF\u95F4\u9694\u8BBE\u7F6E\u51B3\u5B9A\uFF1B\u5E94\u7528\u540E\u53EF\u7EE7\u7EED\u9010\u6B65\u7F16\u8F91\u3002" })] }) }), SP_JSX.jsx(Action, { disabled: !timingPreview || !draft.steps.some(s => s.action !== "wait"), onClick: () => { if (!timingPreview)
+                                return; setSteps(timingPreview); setTimingUndo(draft.steps); setTimingOpen(false); }, children: "\u5E94\u7528\u5230\u6574\u4E2A\u5B8F" })] })] });
     const held = new Set();
     for (const s of draft.steps) {
         if (s.action === "down")
@@ -150,7 +204,7 @@ function Editor({ macro, onBack, onSaved }) {
     }
     if (stepOpen && current)
         return SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(Back, { onClick: () => setStepOpen(false), label: "\u8FD4\u56DE\u65F6\u95F4\u7EBF" }), SP_JSX.jsxs(DFL.PanelSection, { title: `步骤 ${selected + 1} / ${draft.steps.length}`, children: [SP_JSX.jsx(Row, { children: SP_JSX.jsx(DFL.DropdownItem, { label: "\u52A8\u4F5C", selectedOption: current.action, rgOptions: [option("tap", "触发（按下再松开）"), option("down", "按下"), option("up", "松开"), option("wait", "仅等待")], onChange: x => update({ action: x.data, ...(x.data === "tap" ? { hold: current.hold ?? 80 } : {}) }) }) }), current.action !== "wait" && SP_JSX.jsx(Row, { children: SP_JSX.jsx(DFL.DropdownItem, { label: "\u6309\u952E", selectedOption: current.button, rgOptions: BTN.map(b => option(b, btnLabel(b))), onChange: x => update({ button: x.data }) }) }), SP_JSX.jsx(NumberEntry, { label: "\u4E0E\u4E0A\u4E00\u6B65\u7684\u95F4\u9694\uFF08\u6BEB\u79D2\uFF09", value: current.delay, set: n => update({ delay: n }), max: 600000 }), current.action === "tap" && SP_JSX.jsx(NumberEntry, { label: "\u6309\u4F4F\u65F6\u95F4\uFF08\u6BEB\u79D2\uFF09", value: current.hold ?? 80, set: n => update({ hold: n }), min: 1, max: 600000 }, selected), SP_JSX.jsx(Action, { onClick: () => update({ delay: Math.max(0, current.delay - 100) }), children: "\u95F4\u9694 \u2212100 ms" }), SP_JSX.jsx(Action, { onClick: () => update({ delay: Math.min(600000, current.delay + 100) }), children: "\u95F4\u9694 +100 ms" }), SP_JSX.jsx(Action, { onClick: () => setSelected(selected - 1), disabled: selected === 0, children: "\u7F16\u8F91\u4E0A\u4E00\u6B65" }), SP_JSX.jsx(Action, { onClick: () => setSelected(selected + 1), disabled: selected === draft.steps.length - 1, children: "\u7F16\u8F91\u4E0B\u4E00\u6B65" }), error && SP_JSX.jsx(Row, { children: SP_JSX.jsx("div", { style: { color: "#ffaaaa" }, children: error }) }), SP_JSX.jsx(Action, { onClick: save, disabled: busy || !draft.name.trim(), children: "\u4FDD\u5B58\u6574\u4E2A\u5B8F" }), SP_JSX.jsx(Action, { onClick: () => setStepOpen(false), children: "\u8FD4\u56DE\u65F6\u95F4\u7EBF" })] }), SP_JSX.jsxs(DFL.PanelSection, { title: "\u6B65\u9AA4\u64CD\u4F5C", children: [SP_JSX.jsx(Action, { onClick: () => update({ delay: Math.max(0, current.delay - 10) }), children: "\u5EF6\u65F6 \u221210 ms" }), SP_JSX.jsx(Action, { onClick: () => update({ delay: Math.min(600000, current.delay + 10) }), children: "\u5EF6\u65F6 +10 ms" }), SP_JSX.jsx(Action, { onClick: () => swap(selected - 1), disabled: selected === 0, children: "\u5411\u524D\u79FB\u52A8\u4E00\u6B65" }), SP_JSX.jsx(Action, { onClick: () => swap(selected + 1), disabled: selected === draft.steps.length - 1, children: "\u5411\u540E\u79FB\u52A8\u4E00\u6B65" }), SP_JSX.jsx(Action, { onClick: () => insert("before", blank()), disabled: draft.steps.length >= 6000, children: "\u5728\u524D\u9762\u63D2\u5165\u52A8\u4F5C" }), SP_JSX.jsx(Action, { onClick: () => insert("after", { ...current }), disabled: draft.steps.length >= 6000, children: "\u590D\u5236\u6B65\u9AA4" }), SP_JSX.jsx(Action, { onClick: remove, children: "\u5220\u9664\u6B65\u9AA4" })] })] });
-    return SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsxs(DFL.PanelSection, { title: "\u5B8F\u7F16\u8F91\u5668", children: [SP_JSX.jsx(Row, { children: SP_JSX.jsxs("div", { style: block, children: [SP_JSX.jsxs("div", { style: { fontSize: 20, fontWeight: 700 }, children: [draft.steps.length, " \u6B65 \u00B7 ", (duration(draft.steps) / 1000).toFixed(3), " s"] }), SP_JSX.jsxs("div", { style: subtle, children: [dirty || !macro.id ? "尚未保存" : "已保存", " \u00B7 \u5EF6\u65F6\u6307\u52A8\u4F5C\u524D\u7B49\u5F85\u65F6\u95F4\uFF1B\u89E6\u53D1\u4F1A\u81EA\u52A8\u6309\u4E0B\u518D\u677E\u5F00"] })] }) }), SP_JSX.jsx(Row, { children: SP_JSX.jsx(DFL.TextField, { label: "\u5B8F\u540D\u79F0", value: draft.name, onChange: e => { const name = e.currentTarget.value; setDraft(d => ({ ...d, name })); } }) }), held.size > 0 && SP_JSX.jsx(Row, { children: SP_JSX.jsxs("div", { style: { ...subtle, color: "#ffd595" }, children: ["\u672B\u5C3E\u4ECD\u6309\u4F4F\uFF1A", [...held].map(btnLabel).join("、"), "\u3002\u56DE\u653E\u7ED3\u675F\u4F1A\u81EA\u52A8\u677E\u5F00\u3002"] }) }), error && SP_JSX.jsx(Row, { children: SP_JSX.jsx("div", { style: { color: "#ffaaaa" }, children: error }) }), SP_JSX.jsx(Action, { onClick: save, disabled: busy || !draft.name.trim() || draft.steps.length > 6000, children: "\u4FDD\u5B58\u5E76\u8FD4\u56DE" }), SP_JSX.jsx(Action, { onClick: () => dirty ? setDiscard(true) : onBack(), disabled: busy, children: "\u8FD4\u56DE" }), discard && SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(Action, { onClick: onBack, children: "\u653E\u5F03\u672A\u4FDD\u5B58\u7684\u4FEE\u6539" }), SP_JSX.jsx(Action, { onClick: () => setDiscard(false), children: "\u7EE7\u7EED\u7F16\u8F91" })] })] }), SP_JSX.jsxs(DFL.PanelSection, { title: `动作时间线 · ${page + 1}/${pages}`, children: [!current && SP_JSX.jsx(Row, { children: SP_JSX.jsx("div", { style: subtle, children: "\u7A7A\u5B8F\u3002\u53EF\u4EE5\u63D2\u5165\u4E00\u4E2A\u6309\u952E\u6216\u7B49\u5F85\u52A8\u4F5C\u3002" }) }), draft.steps.slice(page * pageSize, (page + 1) * pageSize).map((s, i) => {
+    return SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsxs(DFL.PanelSection, { title: "\u5B8F\u7F16\u8F91\u5668", children: [SP_JSX.jsx(Row, { children: SP_JSX.jsxs("div", { style: block, children: [SP_JSX.jsxs("div", { style: { fontSize: 20, fontWeight: 700 }, children: [draft.steps.length, " \u6B65 \u00B7 ", (duration(draft.steps) / 1000).toFixed(3), " s"] }), SP_JSX.jsxs("div", { style: subtle, children: [dirty || !macro.id ? "尚未保存" : "已保存", " \u00B7 \u5EF6\u65F6\u6307\u52A8\u4F5C\u524D\u7B49\u5F85\u65F6\u95F4\uFF1B\u89E6\u53D1\u4F1A\u81EA\u52A8\u6309\u4E0B\u518D\u677E\u5F00"] })] }) }), SP_JSX.jsx(Row, { children: SP_JSX.jsx(DFL.TextField, { label: "\u5B8F\u540D\u79F0", value: draft.name, onChange: e => { const name = e.currentTarget.value; setDraft(d => ({ ...d, name })); } }) }), held.size > 0 && SP_JSX.jsx(Row, { children: SP_JSX.jsxs("div", { style: { ...subtle, color: "#ffd595" }, children: ["\u672B\u5C3E\u4ECD\u6309\u4F4F\uFF1A", [...held].map(btnLabel).join("、"), "\u3002\u56DE\u653E\u7ED3\u675F\u4F1A\u81EA\u52A8\u677E\u5F00\u3002"] }) }), error && SP_JSX.jsx(Row, { children: SP_JSX.jsx("div", { style: { color: "#ffaaaa" }, children: error }) }), SP_JSX.jsx(MenuLink, { title: "\u7EDF\u4E00\u5EF6\u65F6", subtitle: "\u6279\u91CF\u8BBE\u7F6E\u6309\u4E0B\u4FDD\u6301\u548C\u677E\u5F00\u95F4\u9694", disabled: busy || !draft.steps.some(s => s.action !== "wait"), onClick: () => setTimingOpen(true) }), timingUndo && SP_JSX.jsx(Action, { onClick: () => { setSteps(timingUndo); setTimingUndo(null); setSelected(0); }, children: "\u64A4\u9500\u7EDF\u4E00\u5EF6\u65F6\uFF08\u6062\u590D\u5E94\u7528\u524D\u65F6\u95F4\u7EBF\uFF09" }), SP_JSX.jsx(Action, { onClick: save, disabled: busy || !draft.name.trim() || draft.steps.length > 6000, children: "\u4FDD\u5B58\u5E76\u8FD4\u56DE" }), SP_JSX.jsx(Action, { onClick: () => dirty ? setDiscard(true) : onBack(), disabled: busy, children: "\u8FD4\u56DE" }), discard && SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(Action, { onClick: onBack, children: "\u653E\u5F03\u672A\u4FDD\u5B58\u7684\u4FEE\u6539" }), SP_JSX.jsx(Action, { onClick: () => setDiscard(false), children: "\u7EE7\u7EED\u7F16\u8F91" })] })] }), SP_JSX.jsxs(DFL.PanelSection, { title: `动作时间线 · ${page + 1}/${pages}`, children: [!current && SP_JSX.jsx(Row, { children: SP_JSX.jsx("div", { style: subtle, children: "\u7A7A\u5B8F\u3002\u53EF\u4EE5\u63D2\u5165\u4E00\u4E2A\u6309\u952E\u6216\u7B49\u5F85\u52A8\u4F5C\u3002" }) }), draft.steps.slice(page * pageSize, (page + 1) * pageSize).map((s, i) => {
                         const idx = page * pageSize + i;
                         return SP_JSX.jsx(Row, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", onClick: () => { setSelected(idx); setStepOpen(true); }, children: SP_JSX.jsxs("div", { style: { display: "flex", alignItems: "center", gap: 8, textAlign: "left", width: "100%", color: idx === selected ? "#a0d9ff" : "white" }, children: [SP_JSX.jsxs("div", { style: { width: 28, fontSize: 12 }, children: [idx === selected ? "▶ " : "", idx + 1] }), SP_JSX.jsx("div", { style: { flex: 1, fontWeight: 600 }, children: stepsLabel(s) }), SP_JSX.jsxs("div", { style: { fontVariantNumeric: "tabular-nums", fontSize: 12 }, children: [s.delay, " ms"] })] }) }) }, idx);
                     }), pages > 1 && SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(Action, { onClick: () => setSelected(Math.max(0, (page - 1) * pageSize)), disabled: page === 0, children: "\u4E0A\u4E00\u9875" }), SP_JSX.jsx(Action, { onClick: () => setSelected(Math.min(draft.steps.length - 1, (page + 1) * pageSize)), disabled: page + 1 >= pages, children: "\u4E0B\u4E00\u9875" }), SP_JSX.jsx(Row, { children: SP_JSX.jsx(DFL.DropdownItem, { label: "\u8DF3\u5230\u6B65\u9AA4", selectedOption: selected, rgOptions: draft.steps.map((s, i) => option(i, `${i + 1}. ${stepsLabel(s)} · ${s.delay} ms`)), onChange: x => { setSelected(x.data); setStepOpen(true); } }) })] })] }), SP_JSX.jsxs(DFL.PanelSection, { title: "\u6DFB\u52A0\u52A8\u4F5C", children: [SP_JSX.jsx(Action, { onClick: () => { const next = [...draft.steps, blank()]; setSteps(next); setSelected(next.length - 1); setStepOpen(true); }, disabled: draft.steps.length >= 6000, children: "\uFF0B \u6DFB\u52A0\u6309\u952E" }), SP_JSX.jsx(Action, { onClick: () => { const next = [...draft.steps, { button: "A", action: "wait", delay: 1000 }]; setSteps(next); setSelected(next.length - 1); setStepOpen(true); }, disabled: draft.steps.length >= 6000, children: "\uFF0B \u6DFB\u52A0\u7B49\u5F85" })] })] });

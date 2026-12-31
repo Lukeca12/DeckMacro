@@ -25,7 +25,7 @@ except ImportError:
 
 RELEASE_API = "https://api.github.com/repos/Lukeca12/DeckMacro/releases/latest"
 RELEASE_BASE = "https://github.com/Lukeca12/DeckMacro/releases/download/"
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 
 def version_tuple(value):
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", value):

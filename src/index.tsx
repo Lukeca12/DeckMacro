@@ -3,7 +3,7 @@ import { ButtonItem, DropdownItem, PanelSection, PanelSectionRow, TextField, Nav
 import { callable, definePlugin, toaster } from "@decky/api";
 import { VERSION, LATEST_URL, UpdateInfo, canInstallUpdate, requestUpdate } from "./updater";
 
-type Step = { button: string; action: "down" | "up" | "wait" | "tap"; delay: number; hold?: number };
+import { type Step, duration, uniformTiming, hasOverlap } from "./timing";
 type Macro = { id?: string; name: string; steps: Step[] };
 type BackKey = "L4" | "L5" | "R4" | "R5" | "Y1" | "Y2";
 type TriggerMode = "once" | "toggle" | "hold";
@@ -46,7 +46,6 @@ const BTN = ["A","B","X","Y","L1","R1","L2","R2","L3","R3","View","Menu","Up","D
 const TRIG = ["L1+R1","View+Menu","L1+Y","R1+X","L3+Y"];
 const DISPLAY: Record<string,string> = {Up:"↑",Down:"↓",Left:"←",Right:"→",View:"View",Menu:"Menu"};
 const btnLabel = (b:string) => DISPLAY[b] || b;
-const duration = (s: Step[]) => s.reduce((n,x) => n+x.delay+(x.action==="tap"?(x.hold??80):0),0);
 const blank = (): Step => ({button:"A", action:"tap", delay:100,hold:80});
 const stepsLabel = (s: Step) => s.action === "wait" ? "等待" :
   `${btnLabel(s.button)} ${s.action === "tap" ? `触发 · 按住 ${s.hold??80} ms` : s.action === "down" ? "按下" : "松开"}`;
@@ -88,6 +87,10 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
   const [draft,setDraft]=useState<Macro>(()=>({...macro,steps:macro.steps.map(s=>({...s}))}));
   const [selected,setSelected]=useState(0);
   const [stepOpen,setStepOpen]=useState(false);
+  const [timingOpen,setTimingOpen]=useState(false);
+  const [downMs,setDownMs]=useState(50);
+  const [upMs,setUpMs]=useState(50);
+  const [timingUndo,setTimingUndo]=useState<Step[]|null>(null);
   const [busy,setBusy]=useState(false);
   const [discard,setDiscard]=useState(false);
   const [error,setError]=useState("");
@@ -96,8 +99,8 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
   const pageSize=6;
   const page=Math.floor(selected/pageSize);
   const pages=Math.max(1,Math.ceil(draft.steps.length/pageSize));
-  const update=(patch:Partial<Step>)=>setDraft(d=>({...d,steps:d.steps.map((s,i)=>i===selected?{...s,...patch}:s)}));
-  const setSteps=(steps:Step[])=>setDraft(d=>({...d,steps}));
+  const update=(patch:Partial<Step>)=>{setTimingUndo(null);setDraft(d=>({...d,steps:d.steps.map((s,i)=>i===selected?{...s,...patch}:s)}));};
+  const setSteps=(steps:Step[])=>{setTimingUndo(null);setDraft(d=>({...d,steps}));};
   function insert(where:"before"|"after",s:Step) {
     const at=draft.steps.length===0?0:selected+(where==="after"?1:0);
     const next=[...draft.steps]; next.splice(at,0,s);setSteps(next);setSelected(at);setStepOpen(true);
@@ -119,6 +122,32 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
       toast("宏已保存");onSaved(r.data.id);
     }catch(e){setError(String(e));}finally{setBusy(false);}
   }
+  let timingPreview:Step[]|null=null;
+  let timingError="";
+  if(timingOpen){
+    try{timingPreview=uniformTiming(draft.steps,downMs,upMs);}
+    catch(e){timingError=String(e);}
+  }
+  if(timingOpen)return <>
+    <Back onClick={()=>setTimingOpen(false)} label="返回宏编辑器"/>
+    <PanelSection title="统一延时">
+      <Row><div style={block}>
+        <div style={{fontWeight:600}}>按下 {downMs} ms → 松开 {upMs} ms → 下一键</div>
+        <div style={subtle}>一次修改整个宏的按键间隔。首个按键立即执行，手动添加的等待保留。</div>
+      </div></Row>
+      <NumberEntry label="按下保持（毫秒）" value={downMs} set={setDownMs} min={1} max={600000}/>
+      <NumberEntry label="松开后间隔（毫秒）" value={upMs} set={setUpMs} max={600000}/>
+      <Row><div style={{fontWeight:600}}>常用预设</div></Row>
+      {[30,50,100,200].map(ms=><Action key={ms} onClick={()=>{setDownMs(ms);setUpMs(ms);}}>{downMs===ms&&upMs===ms?"✓ ":""}{ms} / {ms} ms</Action>)}
+      {hasOverlap(draft.steps)&&<Row><div style={{...subtle,color:"#ffd595"}}>包含组合键：保留原按下/松开顺序，按事件统一间隔；重叠期间单键的实际保持时间可能更长。</div></Row>}
+      {timingError&&<Row><div style={{color:"#ffaaaa"}}>{timingError}</div></Row>}
+      {timingPreview&&<Row><div style={block}>
+        <div style={{fontWeight:600}}>总时长 {(duration(draft.steps)/1000).toFixed(3)} s → {(duration(timingPreview)/1000).toFixed(3)} s</div>
+        <div style={subtle}>最后一次松开后的循环等待仍由循环间隔设置决定；应用后可继续逐步编辑。</div>
+      </div></Row>}
+      <Action disabled={!timingPreview||!draft.steps.some(s=>s.action!=="wait")} onClick={()=>{if(!timingPreview)return;setSteps(timingPreview);setTimingUndo(draft.steps);setTimingOpen(false);}}>应用到整个宏</Action>
+    </PanelSection>
+  </>;
   const held=new Set<string>();
   for(const s of draft.steps){if(s.action==="down")held.add(s.button);else if(s.action==="up")held.delete(s.button);}
   if(stepOpen&&current)return <>
@@ -153,6 +182,8 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
       <Row><TextField label="宏名称" value={draft.name} onChange={e=>{const name=e.currentTarget.value;setDraft(d=>({...d,name}));}}/></Row>
       {held.size>0&&<Row><div style={{...subtle,color:"#ffd595"}}>末尾仍按住：{[...held].map(btnLabel).join("、")}。回放结束会自动松开。</div></Row>}
       {error&&<Row><div style={{color:"#ffaaaa"}}>{error}</div></Row>}
+      <MenuLink title="统一延时" subtitle="批量设置按下保持和松开间隔" disabled={busy||!draft.steps.some(s=>s.action!=="wait")} onClick={()=>setTimingOpen(true)}/>
+      {timingUndo&&<Action onClick={()=>{setSteps(timingUndo);setTimingUndo(null);setSelected(0);}}>撤销统一延时（恢复应用前时间线）</Action>}
       <Action onClick={save} disabled={busy||!draft.name.trim()||draft.steps.length>6000}>保存并返回</Action>
       <Action onClick={()=>dirty?setDiscard(true):onBack()} disabled={busy}>返回</Action>
       {discard&&<><Action onClick={onBack}>放弃未保存的修改</Action><Action onClick={()=>setDiscard(false)}>继续编辑</Action></>}

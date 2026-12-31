@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.2 — Uniform timing shortcut
+
+- Batch set press duration and release-to-next-input interval independently, with 30/50/100/200 ms presets.
+- Preview total duration, apply to the draft only, undo before subsequent step edits. Preserve input order and explicit waits; warn about overlapping buttons.
+- 47 backend tests and 8 timing tests pass; physical-device UI verification pending.
+
 ## v0.3.1 — Rear-key binding and timing improvements
 
 - Choose a macro on a dedicated selection page; save from the individual rear-key page and keep the menu open after arming. Show saved/armed/failed state and last detected rear key.
