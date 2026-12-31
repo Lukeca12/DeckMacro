@@ -27,7 +27,7 @@ except ImportError:
 
 RELEASE_API = "https://api.github.com/repos/Lukeca12/DeckMacro/releases/latest"
 RELEASE_BASE = "https://github.com/Lukeca12/DeckMacro/releases/download/"
-VERSION = "0.3.5"
+VERSION = "0.4.0"
 
 def version_tuple(value):
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", value):
@@ -405,6 +405,183 @@ class VirtualPad:
                 os.close(self.fd)
                 self.fd = None
 
+# Existing Steam Input output is already the game-facing controller. Writing
+# input_event to its evdev handle injects into the same Linux input device
+# without creating a new controller, changing slots or grabbing hardware.
+def steam_output_name(name):
+    return isinstance(name, str) and (name == "Steam Virtual Gamepad" or
+        re.fullmatch(r"Microsoft X-Box 360 pad [0-9]+", name) is not None)
+
+def evdev_name(fd):
+    buf = bytearray(256)
+    fcntl.ioctl(fd, ioctl_code(2, "E", 0x06, len(buf)), buf, True)
+    return bytes(buf).split(b"\0", 1)[0].decode("utf-8", "replace")
+
+def is_virtual_event(path):
+    if not re.fullmatch(r"/dev/input/event[0-9]+", path):
+        return False
+    try:
+        actual = (Path("/sys/class/input") / Path(path).name / "device").resolve(strict=True)
+        return str(actual).startswith("/sys/devices/virtual/input/")
+    except OSError:
+        return False
+
+def scan_merge_outputs():
+    result = []
+    for path in sorted(glob.glob("/dev/input/event*")):
+        if not is_virtual_event(path):
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                name = evdev_name(fd)
+                if steam_output_name(name) and set(KEYS.values()).issubset(bits(fd, EV_KEY, 96)):
+                    result.append({"id": path, "name": name})
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
+    return result
+
+def select_merge_output(target, outputs):
+    candidates = [d for d in outputs if not target or d["name"] == target]
+    if len(candidates) != 1:
+        if not candidates:
+            raise ValueError("未找到游戏的 Steam Input 虚拟手柄。先启动游戏并启用 Steam Input，再刷新输出设备。")
+        raise ValueError("检测到多个游戏输出手柄，请在设置 → 宏输出方式中选择一个。")
+    return candidates[0]
+
+class MergedPad:
+    """Experimental direct output to an existing, validated Steam virtual pad.
+
+    No EVIOCGRAB, no uinput creation, no writes to physical hardware. Only
+    release buttons/axes injected by this instance, never reset unrelated axes.
+    """
+    def __init__(self, device, physical=lambda: set()):
+        path = device["id"]
+        if not is_virtual_event(path) or not steam_output_name(device["name"]):
+            raise ValueError("拒绝写入非 Steam 虚拟手柄")
+        self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+        self.name = device["name"]
+        self.path = path
+        self.physical = physical
+        self.ready = time.monotonic()
+        self.held = set()
+        self.owned_keys = set()
+        self.owned_axes = {}
+        self.axes = {}
+        try:
+            if not is_virtual_event(path) or evdev_name(self.fd) != self.name or not set(KEYS.values()).issubset(bits(self.fd, EV_KEY, 96)):
+                raise ValueError("输出节点已改变或不是支持的手柄")
+            caps = bits(self.fd, EV_ABS, 16)
+            for code in (2, 5, 16, 17):
+                if code in caps:
+                    lo, hi = abs_range(self.fd, code)
+                    if (code in (2,5) and 0 <= lo < hi) or (code in (16,17) and lo < 0 < hi):
+                        self.axes[code] = (lo, hi)
+        except BaseException:
+            os.close(self.fd)
+            self.fd = None
+            raise
+
+    def key_state(self, code):
+        buf = bytearray(96)
+        fcntl.ioctl(self.fd, ioctl_code(2, "E", 0x18, len(buf)), buf, True)
+        return bool(buf[code//8] & (1 << (code%8)))
+
+    def axis_state(self, code):
+        buf = bytearray(24)
+        fcntl.ioctl(self.fd, ioctl_code(2, "E", 0x40 + code, len(buf)), buf, True)
+        return struct.unpack("=iiiiii", buf)[0]
+
+    def emit(self, typ, code, value):
+        if self.fd is None:
+            raise OSError("合并输出已关闭")
+        data = EVENT.pack(0,0,typ,code,value) + EVENT.pack(0,0,EV_SYN,0,0)
+        if os.write(self.fd,data) != len(data):
+            raise OSError("合并输出写入不完整")
+        # Some drivers ignore injection. Check actual state instead of silently
+        # reporting success. Overlapping live input can also change the state.
+        observed = int(self.key_state(code)) if typ == EV_KEY else self.axis_state(code)
+        if observed != value:
+            raise OSError("游戏手柄未接受合并指令或实体输入同时改变，请尝试兼容模式")
+
+    def action(self, button, down):
+        if down:
+            self.held.add(button)
+        else:
+            self.held.discard(button)
+        physical = self.physical()
+        if button in KEYS:
+            code = KEYS[button]
+            if down:
+                if code not in self.owned_keys and not self.key_state(code) and button not in physical:
+                    self.owned_keys.add(code)
+                    self.emit(EV_KEY,code,1)
+            elif code in self.owned_keys:
+                if button not in physical and self.key_state(code):
+                    self.emit(EV_KEY,code,0)
+                self.owned_keys.discard(code)
+            return
+        axis, involved = ((2,{"L2"}) if button=="L2" else (5,{"R2"}) if button=="R2" else
+                          (16,{"Left","Right"}) if button in ("Left","Right") else (17,{"Up","Down"}))
+        if axis not in self.axes:
+            raise ValueError("当前游戏手柄不支持 " + button + " 合并输出")
+        lo, hi = self.axes[axis]
+        neutral = lo if axis in (2,5) else 0
+        if axis in (2,5):
+            desired = hi if self.held & involved else neutral
+        else:
+            neg,pos = ("Left","Right") if axis==16 else ("Up","Down")
+            desired = lo if neg in self.held and pos not in self.held else hi if pos in self.held and neg not in self.held else 0
+        current = self.axis_state(axis)
+        if physical & involved or (axis in self.owned_axes and current != self.owned_axes[axis]):
+            self.owned_axes.pop(axis, None)
+            return
+        if axis not in self.owned_axes and current != neutral:
+            return
+        if current != desired:
+            self.owned_axes[axis] = desired
+            self.emit(EV_ABS,axis,desired)
+        if desired == neutral:
+            self.owned_axes.pop(axis,None)
+
+    def release(self):
+        if self.fd is None:
+            return
+        physical = self.physical()
+        # Try all owned controls even if one release fails.
+        error = None
+        for code in list(self.owned_keys):
+            try:
+                if REVERSE.get(code) not in physical and self.key_state(code):
+                    self.emit(EV_KEY,code,0)
+            except OSError as e:
+                error=e
+            else:
+                self.owned_keys.discard(code)
+        for axis,value in list(self.owned_axes.items()):
+            try:
+                involved = {2:{"L2"},5:{"R2"},16:{"Left","Right"},17:{"Up","Down"}}[axis]
+                neutral = self.axes[axis][0] if axis in (2,5) else 0
+                if not physical & involved and self.axis_state(axis)==value:
+                    self.emit(EV_ABS,axis,neutral)
+            except OSError as e:
+                error=e
+            else:
+                self.owned_axes.pop(axis,None)
+        self.held.clear()
+        if error:
+            raise error
+
+    def close(self):
+        if self.fd is not None:
+            try:
+                self.release()
+            finally:
+                os.close(self.fd)
+                self.fd=None
+
 def validate_macro(obj):
     if not isinstance(obj, dict):
         raise ValueError("宏格式错误")
@@ -456,6 +633,19 @@ class Engine:
         self.shutdown = threading.Event()
         self.cancel = threading.Event()
         self.pad_factory = pad_factory
+        self.output_mode = "merged" if pad_factory is VirtualPad else "virtual"
+        self.output_target = ""
+        self.output_label = ""
+        self.physical_snapshot = set()
+        self.output_path = self.path.with_name("output_settings.json")
+        if self.output_path.is_file():
+            try:
+                cfg = json.loads(self.output_path.read_text())
+                if cfg.get("mode") in ("merged","virtual") and (not cfg.get("target") or steam_output_name(cfg["target"])):
+                    self.output_mode=cfg["mode"]
+                    self.output_target=cfg.get("target","")
+            except (OSError, ValueError, AttributeError):
+                pass
         self.pad = None
         self.worker = None
         self.monitor = None
@@ -616,7 +806,7 @@ class Engine:
                 if not config:
                     raise ValueError("Steam Deck 请绑定 L4/L5/R4/R5")
                 fd, path, initial = open_native_deck()
-                decoder = decode_deck_report
+                decoder = decode_native_buttons
                 label = "Steam Deck"
             try:
                 self._ensure_pad()
@@ -627,7 +817,8 @@ class Engine:
             self.back_session = session
             self.back_cfg = config
             self.back_last_key = ""
-            self.back_held = set(initial) & (set(BACK_KEYS) | STOP)
+            self.back_held = set(initial)
+            self.physical_snapshot = set(initial) & set(BUTTONS)
             self.source = None
             self.source_name = label + " 原生背键 (" + path.rsplit("/", 1)[-1] + ")"
             self.mode = "armed"
@@ -661,6 +852,7 @@ class Engine:
         except Exception as e:
             with self.lock:
                 if self.back_session is session:
+                    self.physical_snapshot = set()
                     self.stop()
                     self.error = "背键监听停止：" + str(e)
         finally:
@@ -672,6 +864,7 @@ class Engine:
                 return
             pressed = held - self.back_held
             self.back_held = set(held)
+            self.physical_snapshot = set(held) & set(BUTTONS)
             seen = next((k for k in BACK_KEYS if k in pressed), None)
             if seen:
                 self.back_last_key = seen
@@ -711,6 +904,7 @@ class Engine:
     def _choose_source(self, ident):
         """Prefer a working native Deck source in Auto mode; retain evdev fallback."""
         self.held.clear()
+        self.physical_snapshot = set()
         self.chord.clear()
         self.source = None
         self.native_session = None
@@ -751,6 +945,7 @@ class Engine:
         session = object()
         self.native_session = session
         self.native_held = set(initial) & set(BUTTONS)
+        self.physical_snapshot = set(self.native_held)
         self.native_thread = threading.Thread(target=self._native_monitor, args=(fd, session, self.native_decoder), daemon=True)
         try:
             self.native_thread.start()
@@ -782,6 +977,7 @@ class Engine:
         except Exception as e:
             with self.lock:
                 if self.native_session is session:
+                    self.physical_snapshot = set()
                     self.stop(save_record=True)
                     self.error = "原生输入已停止：" + str(e)
         finally:
@@ -795,6 +991,7 @@ class Engine:
             current = set(held) & set(BUTTONS)
             previous = self.native_held
             self.native_held = current
+            self.physical_snapshot = set(current)
             if self.mode == "countdown":
                 if stamp < self.rec_begin:
                     return
@@ -877,9 +1074,32 @@ class Engine:
         self.rec = []
         self.rec_last = None
 
+    def set_output(self, mode, target=""):
+        with self.lock:
+            if self.mode != "idle":
+                raise ValueError("请先停止录制或回放")
+            if mode not in ("merged","virtual") or not isinstance(target,str) or (target and not steam_output_name(target)):
+                raise ValueError("输出方式无效")
+            self.output_path.parent.mkdir(parents=True,exist_ok=True)
+            tmp=self.output_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"mode":mode,"target":target}))
+            os.replace(tmp,self.output_path)
+            self.output_mode,self.output_target=mode,target
+            self.output_label=""
+            self.error=""
+
     def _ensure_pad(self):
-        if self.pad is None:
+        if self.pad is not None:
+            return
+        if self.output_mode == "merged":
+            device=select_merge_output(self.output_target,scan_merge_outputs())
+            if self.source == device["id"]:
+                raise ValueError("录制/触发输入和游戏输出不能是同一节点，请在设置中选择原生 HID")
+            self.pad = MergedPad(device,lambda: self.physical_snapshot)
+            self.output_label="合并 · "+device["name"]
+        else:
             self.pad = self.pad_factory()
+            self.output_label="独立虚拟手柄"
 
     def arm(self, ident, macro_id, trigger, repeats, gap):
         with self.lock:
@@ -1038,6 +1258,8 @@ class Engine:
                 self.held.add(button)
             else:
                 self.held.discard(button)
+            if self.native_session is None and self.back_session is None:
+                self.physical_snapshot = set(self.held)
             if self.mode == "countdown":
                 return
             if down and STOP.issubset(self.held):
@@ -1136,6 +1358,7 @@ class Engine:
         with self.lock:
             if expected is not None and self.source != expected:
                 return
+            self.physical_snapshot = set()
             self.stop(save_record=True)
             self.error = "输入设备错误：" + str(e)
 
@@ -1153,6 +1376,7 @@ class Engine:
                     "backArmed": self.back_session is not None,
                     "backPlaying": self.back_playing,
                     "backLastKey": self.back_last_key,
+                    "outputMode": self.output_mode, "outputTarget": self.output_target, "outputLabel": self.output_label,
                     "backBindings": copy.deepcopy(self.bindings),
                     "catalogRevision": self.catalog_revision,
                     "macros": None if revision == self.catalog_revision else copy.deepcopy(self.macros)}
@@ -1189,6 +1413,12 @@ class Plugin:
     async def devices(self):
         return [{"id": LEGION_SOURCE, "name": "Legion Go S 原生 HID", "available": bool(legion_paths())}, {"id": NATIVE_SOURCE, "name": "Steam Deck 原生 HID"}] + [
             {"id": d["id"], "name": d["name"]} for d in scan_devices()]
+
+    async def output_devices(self):
+        return await asyncio.to_thread(scan_merge_outputs)
+
+    async def set_output(self, mode, target=""):
+        return self._run(self.engine.set_output, mode, target)
 
     async def input_diagnostics(self):
         def inspect():

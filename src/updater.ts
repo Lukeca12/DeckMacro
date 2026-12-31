@@ -5,7 +5,7 @@ declare const DeckyBackend: undefined | {
   call: (route:string, ...args:unknown[])=>Promise<unknown>;
 };
 
-export const VERSION="0.3.5";
+export const VERSION="0.4.0";
 export const LATEST_URL="https://github.com/Lukeca12/DeckMacro/releases/latest/download/DeckMacro.zip";
 export type UpdateInfo = {current:string;latest:string;available:boolean;url?:string;sha256?:string};
 export function canInstallUpdate(){

@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.4.0 — Experimental merged Steam Input output
+
+- Default to an existing validated Steam virtual gamepad evdev node; no additional controller, no exclusive input grab.
+- Explicit output-device selection and optional previous separate virtual-pad mode. Fail closed if no compatible device or ambiguous candidates.
+- Preserve unrelated physical input and release only macro-owned keys/axes; guard trigger feedback.
+- 61 backend and 18 frontend logic tests pass. Hardware/SteamOS game compatibility still needs testing.
+
 ## v0.3.5 — In-editor manual button selection
 
 - Replace editor dropdowns with dedicated in-editor button and action selection pages, and numeric jump-to-step.

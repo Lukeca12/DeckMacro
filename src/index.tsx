@@ -21,6 +21,7 @@ type State = {
   error: string; recordedId: string | null; countdown: number; recordCount: number; recordSteps: Step[]; recordHeld: string[]; recordElapsed: number;
   progress: number; source: string; armedTrigger: string;
   backArmed: boolean; backPlaying: string; backLastKey?: string; backBindings: BackBindings;
+  outputMode?: "merged"|"virtual"; outputTarget?: string; outputLabel?: string;
   catalogRevision: string; macros: (Macro & { id: string })[];
 };
 type Device = { id: string; name: string; available?: boolean };
@@ -43,6 +44,8 @@ const saveBackCall = callable<[BackBindings],Result<BackBindings>>("save_back_bi
 const armBackCall = callable<[BackBindings],Result>("arm_back");
 const playCall = callable<[string, string, number, number], Result>("play_macro");
 const stopCall = callable<[], Result>("stop");
+const outputDevicesCall = callable<[], Device[]>("output_devices");
+const setOutputCall = callable<[string,string], Result>("set_output");
 
 const BTN = EDITOR_BUTTONS;
 const TRIG = ["L1+R1","View+Menu","L1+Y","R1+X","L3+Y"];
@@ -231,7 +234,7 @@ function Editor({macro,onBack,onSaved}:{macro:Macro;onBack:()=>void;onSaved:(id:
 }
 
 const UI_BUTTONS:Record<number,string> = {1:"A",2:"B",3:"X",4:"Y",5:"L1",6:"R1",7:"L2",8:"R2",9:"Up",10:"Down",11:"Left",12:"Right",13:"View",14:"Menu",15:"L3",16:"R3"};
-type Screen = "home" | "record" | "macros" | "macro" | "play" | "back" | "binding" | "pickMacro" | "settings" | "diagnostics" | "update";
+type Screen = "home" | "record" | "macros" | "macro" | "play" | "back" | "binding" | "pickMacro" | "settings" | "diagnostics" | "output" | "update";
 function Content(){
   const quickAccessVisible=useQuickAccessVisible();
   const [screen,setScreen]=useState<Screen>("home");
@@ -240,6 +243,7 @@ function Content(){
   const [updateInfo,setUpdateInfo]=useState<UpdateInfo|null>(null);
   const [status,setStatus]=useState<State|null>(null);
   const [devices,setDevices]=useState<Device[]>([]);
+  const [outputDevices,setOutputDevices]=useState<Device[]>([]);
   const [diagnostics,setDiagnostics]=useState<Diagnostics|null>(null);
   const [device,setDevice]=useState("");
   const [selected,setSelected]=useState("");
@@ -304,6 +308,12 @@ function Content(){
       const ds=await devicesCall();if(!isMounted.current)return;
       setDevices(ds);setDevice(prev=>ds.some(d=>d.id===prev)||prev==="steam-menu"?prev:"");
     }catch(e){if(isMounted.current)setError(String(e));}
+  }
+  async function scanOutputs(){
+    try{setOutputDevices(await outputDevicesCall());}catch(e){setError("读取输出设备失败："+String(e));}
+  }
+  async function changeOutput(mode:"merged"|"virtual",target=""){
+    await run(()=>setOutputCall(mode,target));
   }
   async function diagnose(){
     setBusy(true);setError("");
@@ -503,6 +513,7 @@ function Content(){
     <Row><div style={{...block,display:"flex",alignItems:"center",justifyContent:"space-between",gap:10}}>
       <div><div style={{fontSize:16,fontWeight:700}}>{label}</div>
         <div style={subtle}>{isLegion?"Legion Go S":"手柄宏控制器"}{!idle&&status?.source?` · ${status.source}`:""}</div>
+        {!idle&&status?.outputLabel&&<div style={subtle}>输出：{status.outputLabel}</div>}
         {active==="playing"&&<div style={subtle}>当前步骤 {status?.progress}</div>}
         {active==="armed"&&<div style={subtle}>{status?.backArmed?"背键已启用":status?.armedTrigger}</div>}
         {status?.backArmed&&<div style={subtle}>最近识别背键：{status.backLastKey||"等待输入"}{status.backPlaying?" · 正在运行 "+status.backPlaying:""}</div>}
@@ -620,10 +631,25 @@ function Content(){
       <Row><DropdownItem label="输入手柄" disabled={!idle||busy} selectedOption={device} rgOptions={inputOptions} onChange={x=>setDevice(x.data)}/></Row>
       <Row><DropdownItem label="录制倒计时" disabled={!idle||busy} selectedOption={recordDelay} rgOptions={[3,5,10].map(n=>option(n,`${n} 秒`))} onChange={x=>setRecordDelay(x.data)}/></Row>
       <Action disabled={!idle||busy} onClick={()=>void scan()}>刷新输入设备</Action>
+      <MenuLink title="宏输出方式" subtitle={status?.outputMode==="virtual"?"独立虚拟手柄（兼容）":"合并到游戏现有手柄"} onClick={()=>{go("output");void scanOutputs();}}/>
       <MenuLink title="设备诊断" subtitle="查看驱动、节点和权限" onClick={()=>go("diagnostics")}/>
     </PanelSection>
     <PanelSection title="软件">
       <MenuLink title="软件更新" subtitle={`当前版本 v${VERSION}`} onClick={()=>go("update")}/>
+    </PanelSection>
+  </>;
+  if(screen==="output")return <>
+    {header("settings","设置")}{(!idle||message)&&banner}
+    <PanelSection title="宏输出方式">
+      <Action disabled={!idle||busy||!status} onClick={()=>void changeOutput("merged")}>{status?.outputMode!=="virtual"?"✓ ":""}合并输出（优先）</Action>
+      <Action disabled={!idle||busy||!status} onClick={()=>void changeOutput("virtual")}>{status?.outputMode==="virtual"?"✓ ":""}独立虚拟手柄（兼容）</Action>
+      <Row><div style={subtle}>合并模式将宏写入 Steam Input 已有的游戏手柄，不创建第二个手柄。请先打开本地游戏，必要时启用 Steam Input。不同游戏的驱动和映射兼容性可能不同。</div></Row>
+      {status?.outputMode!=="virtual"&&<>
+        <Action disabled={!idle||busy} onClick={()=>void scanOutputs()}>刷新游戏输出设备</Action>
+        <Action disabled={!idle||busy} onClick={()=>void changeOutput("merged","")}>{!status?.outputTarget?"✓ ":""}自动选择（仅一个候选）</Action>
+        {outputDevices.map(d=><Action key={d.id} disabled={!idle||busy} onClick={()=>void changeOutput("merged",d.name)}>{status?.outputTarget===d.name?"✓ ":""}{d.name} · {d.id.split("/").pop()}</Action>)}
+        {!outputDevices.length&&<Row><div style={subtle}>暂无可合并手柄。运行游戏后刷新；若仍找不到，可切换兼容模式。</div></Row>}
+      </>}
     </PanelSection>
   </>;
   if(screen==="diagnostics")return <>
