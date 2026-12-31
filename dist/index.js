@@ -23,7 +23,7 @@ const definePlugin = (fn) => {
     };
 };
 
-const VERSION = "0.3.2";
+const VERSION = "0.3.3";
 const LATEST_URL = "https://github.com/Lukeca12/DeckMacro/releases/latest/download/DeckMacro.zip";
 function canInstallUpdate() {
     return typeof DeckyBackend !== "undefined" && typeof DeckyBackend?.call === "function";

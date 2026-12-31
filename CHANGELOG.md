@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.3 — Secure SteamOS CA trust fix
+
+- Explicitly load OS CA bundles for update HTTPS checks, preserving certificate and hostname verification.
+- Clearer TLS, HTTP and rate-limit errors; no insecure fallback.
+- 51 backend and 8 timing tests pass; network and native installation still need real-device verification.
+
 ## v0.3.2 — Uniform timing shortcut
 
 - Batch set press duration and release-to-next-input interval independently, with 30/50/100/200 ms presets.

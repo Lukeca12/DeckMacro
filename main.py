@@ -11,6 +11,8 @@ import json
 import os
 import re
 import urllib.request
+import urllib.error
+import ssl
 import select
 import struct
 import threading
@@ -25,7 +27,7 @@ except ImportError:
 
 RELEASE_API = "https://api.github.com/repos/Lukeca12/DeckMacro/releases/latest"
 RELEASE_BASE = "https://github.com/Lukeca12/DeckMacro/releases/download/"
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 
 def version_tuple(value):
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", value):
@@ -54,11 +56,46 @@ def parse_release(data, current=VERSION):
         result.update(url=url, sha256=digest[7:].lower())
     return result
 
+# SteamOS is Arch-based, and Decky's bundled Python may look in a different
+# OpenSSL installation for the trust store. Load the OS bundle explicitly,
+# in addition to the normal OpenSSL defaults. Never turn off verification.
+SYSTEM_CA_BUNDLES = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+)
+
+def update_ssl_context():
+    context = ssl.create_default_context()
+    loaded = set()
+    for candidate in SYSTEM_CA_BUNDLES:
+        try:
+            path = Path(candidate).resolve(strict=True)
+            if path in loaded or not path.is_file():
+                continue
+            context.load_verify_locations(cafile=str(path))
+            loaded.add(path)
+        except (OSError, ssl.SSLError):
+            continue
+    # Both hostname and chain verification remain mandatory.
+    return context
+
 def check_release():
     req = urllib.request.Request(RELEASE_API, headers={"User-Agent": "DeckMacro/" + VERSION,
                                  "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(req, timeout=12) as response:
-        raw = response.read(512*1024+1)
+    try:
+        with urllib.request.urlopen(req, timeout=12, context=update_ssl_context()) as response:
+            raw = response.read(512*1024+1)
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 429):
+            raise ValueError("GitHub API 请求受限（HTTP " + str(e.code) + "），请稍后重试") from e
+        raise ValueError("GitHub API 请求失败（HTTP " + str(e.code) + "）") from e
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, ssl.SSLCertVerificationError):
+            raise ValueError("GitHub HTTPS 证书验证失败：系统信任链不完整。请检查系统日期、网络或代理；未关闭证书验证。") from e
+        raise ValueError("无法连接 GitHub：" + str(e.reason)) from e
     if len(raw) > 512*1024:
         raise ValueError("GitHub 发布信息过大")
     return parse_release(json.loads(raw))
